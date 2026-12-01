@@ -1,0 +1,787 @@
+package tui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/baibeicha/goatui/pkg/core/buffer"
+	"github.com/baibeicha/goatui/pkg/core/cell"
+	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/layout"
+	"github.com/baibeicha/goatui/pkg/style"
+	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/goatui/pkg/widgets"
+	"github.com/baibeicha/goatui/pkg/window"
+	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trectacore"
+)
+
+const (
+	defaultSSRFHeight   = 5
+	defaultOutboundsPct = 42
+)
+
+type routesScreen struct {
+	window.BaseScreen
+
+	onRefresh    func()
+	onUpdate     func(daemon.RoutesSnapshot) error
+	onSave       func() (string, error)
+	snapshot     daemon.RoutesSnapshot
+	loadErr      string
+	statusNote   string
+	outboundsTbl *resizableTable
+	routesTbl    *resizableTable
+
+	focusedPanel int // 0: SSRF, 1: Outbounds, 2: Routes
+	ssrfHeight   int
+	outboundsPct int
+	panes        paneLayout
+
+	lastObArea buffer.Rect
+	lastRtArea buffer.Rect
+	obDblClick doubleClickTracker
+	rtDblClick doubleClickTracker
+}
+
+func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) error) *routesScreen {
+	var upd func(daemon.RoutesSnapshot) error
+	if len(onUpdate) > 0 {
+		upd = onUpdate[0]
+	}
+	s := &routesScreen{
+		onRefresh:    onRefresh,
+		onUpdate:     upd,
+		focusedPanel: 2,
+		ssrfHeight:   defaultSSRFHeight,
+		outboundsPct: defaultOutboundsPct,
+		obDblClick:   newDoubleClickTracker(),
+		rtDblClick:   newDoubleClickTracker(),
+	}
+
+	obCols := []widgets.TableColumn{
+		{Title: "Outbound", Width: 16, Align: widgets.AlignLeft},
+		{Title: "Type", Width: 10, Align: widgets.AlignCenter},
+		{Title: "Target / Strategy", Flex: 1, MinWidth: 18, Align: widgets.AlignLeft},
+		{Title: "Pool / Members", Flex: 1, MinWidth: 20, Align: widgets.AlignLeft},
+	}
+	s.outboundsTbl = newResizableTable(obCols).
+		SetTotalRows(0).
+		SetBorder(widgets.TableBorderClean).
+		SetBorderStyle(style.NewStyle().Foreground(cell.ColorHex("#4A4B68"))).
+		SetHeaderStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00D2FF"))).
+		SetRowStyle(style.NewStyle().Foreground(cell.ColorHex("#D0D0E0"))).
+		SetSelectedStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00FFAA")).Background(cell.Color256(236))).
+		SetSelectionPrefix("> ").
+		SetPadding(1)
+	s.outboundsTbl.SetRowProvider(func(row int) []string {
+		if row < 0 || row >= len(s.snapshot.Outbounds) {
+			return []string{"", "", "", ""}
+		}
+		ob := s.snapshot.Outbounds[row]
+		target := ob.Addr
+		poolInfo := "-"
+		switch {
+		case len(ob.Chain) > 0:
+			if target == "" {
+				target = fmt.Sprintf("%d hops", len(ob.Chain))
+			}
+			poolInfo = "chain: [" + strings.Join(ob.Chain, " -> ") + "]"
+		case ob.Graph != nil:
+			if target == "" {
+				target = "entry:" + emptyDash(ob.Graph.Entry)
+			}
+			poolInfo = fmt.Sprintf("graph: %s (%d nodes)", emptyDash(ob.Graph.Entry), len(ob.Graph.Nodes))
+		case ob.Pool != nil:
+			target = ob.Pool.Strategy
+			if target == "" {
+				target = "round-robin"
+			}
+			poolInfo = fmt.Sprintf("[%s] fail=%d cd=%s", strings.Join(ob.Pool.Members, ", "), ob.Pool.FailThreshold, ob.Pool.Cooldown)
+		case ob.LocalAddr != "":
+			poolInfo = "local=" + ob.LocalAddr
+		}
+		if target == "" {
+			target = "-"
+		}
+		name := ob.Name
+		if name == s.snapshot.DefaultOutbound {
+			name += " *"
+		}
+		return []string{name, ob.Type, target, poolInfo}
+	})
+	s.outboundsTbl.SetCellRenderer(func(buf *buffer.Buffer, col widgets.TableColumn, cellRect buffer.Rect, rowIndex int, colIndex int, selected bool) bool {
+		if rowIndex < 0 || rowIndex >= len(s.snapshot.Outbounds) {
+			return false
+		}
+		ob := s.snapshot.Outbounds[rowIndex]
+		bg := cell.DefaultColor()
+		mod := cell.AttrNone
+		if selected {
+			bg = cell.Color256(236)
+			mod = cell.AttrBold
+		}
+		switch colIndex {
+		case 0:
+			fg := cell.ColorHex("#D0D0E0")
+			isDef := ob.Name == s.snapshot.DefaultOutbound
+			if isDef {
+				fg = cell.ColorHex("#00FFAA")
+				mod |= cell.AttrBold
+			} else if ob.Type == "block" {
+				fg = cell.ColorHex("#FF5555")
+			} else if selected {
+				fg = cell.ColorHex("#00FFAA")
+			}
+			name := ob.Name
+			if isDef {
+				name += " *"
+			}
+			if selected {
+				name = "> " + name
+			}
+			widgets.RenderCellText(buf, cellRect, name, col.Align, 1, fg, bg, mod)
+			return true
+		case 1:
+			fg := outboundTypeColor(ob.Type)
+			widgets.RenderCellText(buf, cellRect, ob.Type, col.Align, 1, fg, bg, mod)
+			return true
+		default:
+			return false
+		}
+	})
+
+	rtCols := []widgets.TableColumn{
+		{Title: "#", Width: 4, Align: widgets.AlignRight},
+		{Title: "Subjects", Width: 14, Align: widgets.AlignLeft},
+		{Title: "Domains", Flex: 1, MinWidth: 22, Align: widgets.AlignLeft},
+		{Title: "Ports / Methods", Width: 18, Align: widgets.AlignLeft},
+		{Title: "Outbound", Width: 16, Align: widgets.AlignLeft},
+	}
+	s.routesTbl = newResizableTable(rtCols).
+		SetTotalRows(0).
+		SetBorder(widgets.TableBorderClean).
+		SetBorderStyle(style.NewStyle().Foreground(cell.ColorHex("#4A4B68"))).
+		SetHeaderStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00D2FF"))).
+		SetRowStyle(style.NewStyle().Foreground(cell.ColorHex("#D0D0E0"))).
+		SetSelectedStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00FFAA")).Background(cell.Color256(236))).
+		SetSelectionPrefix("> ").
+		SetPadding(1)
+	s.routesTbl.SetRowProvider(func(row int) []string {
+		if row < 0 || row >= len(s.snapshot.Routes) {
+			return []string{"", "", "", "", ""}
+		}
+		r := s.snapshot.Routes[row]
+		return []string{
+			fmt.Sprintf("%d", row+1),
+			formatSubjectOrProcess(r.Match),
+			formatDomains(r.Match),
+			formatPortsMethods(r.Match),
+			r.Outbound,
+		}
+	})
+	s.routesTbl.SetCellRenderer(func(buf *buffer.Buffer, col widgets.TableColumn, cellRect buffer.Rect, rowIndex int, colIndex int, selected bool) bool {
+		if rowIndex < 0 || rowIndex >= len(s.snapshot.Routes) || colIndex != 4 {
+			return false
+		}
+		r := s.snapshot.Routes[rowIndex]
+		bg := cell.DefaultColor()
+		mod := cell.AttrNone
+		if selected {
+			bg = cell.Color256(236)
+			mod = cell.AttrBold
+		}
+		fg := cell.ColorHex("#00FFAA")
+		obType := s.lookupOutboundType(r.Outbound)
+		if r.Outbound == "block" || obType == "block" {
+			fg = cell.ColorHex("#FF5555")
+		} else if obType == "graph" || obType == "chain" || obType == "pool" {
+			fg = cell.ColorHex("#00D2FF")
+		}
+		widgets.RenderCellText(buf, cellRect, emptyDash(r.Outbound), col.Align, 1, fg, bg, mod)
+		return true
+	})
+
+	return s
+}
+
+func outboundTypeColor(kind string) cell.Color {
+	switch kind {
+	case "block":
+		return cell.ColorHex("#FF5555")
+	case "graph", "chain", "pool":
+		return cell.ColorHex("#00D2FF")
+	case "direct":
+		return cell.ColorHex("#00FF88")
+	case "http", "https", "socks5":
+		return cell.ColorHex("#FFB86C")
+	default:
+		return cell.ColorHex("#D0D0E0")
+	}
+}
+
+func (s *routesScreen) lookupOutboundType(name string) string {
+	for _, ob := range s.snapshot.Outbounds {
+		if ob.Name == name {
+			return ob.Type
+		}
+	}
+	return ""
+}
+
+func (s *routesScreen) SetSaveHandler(fn func() (string, error)) {
+	s.onSave = fn
+}
+
+func (s *routesScreen) resetLayout() {
+	s.ssrfHeight = defaultSSRFHeight
+	s.outboundsPct = defaultOutboundsPct
+	s.outboundsTbl.ResetCols()
+	s.routesTbl.ResetCols()
+}
+
+func (s *routesScreen) openAddRuleModal() window.Modal {
+	return newRouteEditModal(true, trectacore.RouteConfig{}, collectOutboundChoices(s.snapshot), func(created trectacore.RouteConfig) error {
+		next := cloneSnapshot(s.snapshot)
+		next.Routes = append(next.Routes, created)
+		return s.applyPatch(next)
+	})
+}
+
+func (s *routesScreen) openAddOutboundModal() window.Modal {
+	return newOutboundEditModal(true, trectacore.OutboundConfig{Type: "http"}, func(created trectacore.OutboundConfig) error {
+		next := cloneSnapshot(s.snapshot)
+		next.Outbounds = append(next.Outbounds, created)
+		return s.applyPatch(next)
+	})
+}
+
+func (s *routesScreen) openSSRFModal() window.Modal {
+	return newSSRFEditModal(cloneSnapshot(s.snapshot), s.applyPatch)
+}
+
+func (s *routesScreen) activeTable() *resizableTable {
+	if s.focusedPanel == 1 {
+		return s.outboundsTbl
+	}
+	return s.routesTbl
+}
+
+func (s *routesScreen) applyPatch(next daemon.RoutesSnapshot) error {
+	if s.onUpdate == nil {
+		s.snapshot = next
+		s.outboundsTbl.SetTotalRows(len(next.Outbounds))
+		s.routesTbl.SetTotalRows(len(next.Routes))
+		return nil
+	}
+	if err := s.onUpdate(next); err != nil {
+		s.loadErr = err.Error()
+		s.statusNote = ""
+		return err
+	}
+	s.loadErr = ""
+	s.statusNote = "Applied live (press W to save override)"
+	s.snapshot = next
+	s.outboundsTbl.SetTotalRows(len(next.Outbounds))
+	s.routesTbl.SetTotalRows(len(next.Routes))
+	return nil
+}
+
+func cloneSnapshot(snap daemon.RoutesSnapshot) daemon.RoutesSnapshot {
+	cp := snap
+	cp.SSRF.AllowCIDRs = append([]string(nil), snap.SSRF.AllowCIDRs...)
+	cp.SSRF.DenyCIDRs = append([]string(nil), snap.SSRF.DenyCIDRs...)
+	cp.Routes = append([]trectacore.RouteConfig(nil), snap.Routes...)
+	cp.Outbounds = append([]trectacore.OutboundConfig(nil), snap.Outbounds...)
+	cp.Subjects = append([]trectacore.SubjectConfig(nil), snap.Subjects...)
+	return cp
+}
+
+func (s *routesScreen) openEditorForFocused() window.Modal {
+	switch s.focusedPanel {
+	case 0:
+		return newSSRFEditModal(cloneSnapshot(s.snapshot), s.applyPatch)
+	case 1:
+		idx := s.outboundsTbl.Selected()
+		if idx < 0 || idx >= len(s.snapshot.Outbounds) {
+			return nil
+		}
+		ob := s.snapshot.Outbounds[idx]
+		oldName := ob.Name
+		return newOutboundEditModal(false, ob, func(updated trectacore.OutboundConfig) error {
+			next := cloneSnapshot(s.snapshot)
+			next.Outbounds[idx] = updated
+			if next.DefaultOutbound == oldName {
+				next.DefaultOutbound = updated.Name
+			}
+			for i := range next.Routes {
+				if next.Routes[i].Outbound == oldName {
+					next.Routes[i].Outbound = updated.Name
+				}
+			}
+			return s.applyPatch(next)
+		})
+	default:
+		idx := s.routesTbl.Selected()
+		if idx < 0 || idx >= len(s.snapshot.Routes) {
+			return nil
+		}
+		r := s.snapshot.Routes[idx]
+		return newRouteEditModal(false, r, collectOutboundChoices(s.snapshot), func(updated trectacore.RouteConfig) error {
+			next := cloneSnapshot(s.snapshot)
+			next.Routes[idx] = updated
+			return s.applyPatch(next)
+		})
+	}
+}
+
+func (s *routesScreen) openAddModal() window.Modal {
+	if s.focusedPanel == 1 {
+		return newOutboundEditModal(true, trectacore.OutboundConfig{Type: "http"}, func(created trectacore.OutboundConfig) error {
+			next := cloneSnapshot(s.snapshot)
+			next.Outbounds = append(next.Outbounds, created)
+			return s.applyPatch(next)
+		})
+	}
+	return newRouteEditModal(true, trectacore.RouteConfig{}, collectOutboundChoices(s.snapshot), func(created trectacore.RouteConfig) error {
+		next := cloneSnapshot(s.snapshot)
+		next.Routes = append(next.Routes, created)
+		return s.applyPatch(next)
+	})
+}
+
+func (s *routesScreen) deleteFocused() {
+	switch s.focusedPanel {
+	case 1:
+		idx := s.outboundsTbl.Selected()
+		if idx < 0 || idx >= len(s.snapshot.Outbounds) {
+			return
+		}
+		next := cloneSnapshot(s.snapshot)
+		next.Outbounds = append(next.Outbounds[:idx], next.Outbounds[idx+1:]...)
+		_ = s.applyPatch(next)
+	case 2:
+		idx := s.routesTbl.Selected()
+		if idx < 0 || idx >= len(s.snapshot.Routes) {
+			return
+		}
+		next := cloneSnapshot(s.snapshot)
+		next.Routes = append(next.Routes[:idx], next.Routes[idx+1:]...)
+		_ = s.applyPatch(next)
+	}
+}
+
+func (s *routesScreen) moveFocusedRoute(delta int) {
+	if s.focusedPanel != 2 {
+		return
+	}
+	idx := s.routesTbl.Selected()
+	target := idx + delta
+	if idx < 0 || idx >= len(s.snapshot.Routes) || target < 0 || target >= len(s.snapshot.Routes) {
+		return
+	}
+	next := cloneSnapshot(s.snapshot)
+	next.Routes[idx], next.Routes[target] = next.Routes[target], next.Routes[idx]
+	if err := s.applyPatch(next); err == nil {
+		s.routesTbl.Select(target)
+	}
+}
+
+func (s *routesScreen) setDefaultSelectedOutbound() {
+	if s.focusedPanel != 1 {
+		return
+	}
+	idx := s.outboundsTbl.Selected()
+	if idx < 0 || idx >= len(s.snapshot.Outbounds) {
+		return
+	}
+	next := cloneSnapshot(s.snapshot)
+	next.DefaultOutbound = s.snapshot.Outbounds[idx].Name
+	_ = s.applyPatch(next)
+}
+
+func (s *routesScreen) toggleSSRFPrivate() {
+	next := cloneSnapshot(s.snapshot)
+	next.SSRF.DenyPrivateNetworks = !next.SSRF.DenyPrivateNetworks
+	_ = s.applyPatch(next)
+}
+
+func (s *routesScreen) openSelectedDetail() tea.Cmd {
+	if s.focusedPanel == 0 {
+		return window.ShowModal(newSSRFEditModal(cloneSnapshot(s.snapshot), s.applyPatch))
+	}
+	if s.focusedPanel == 1 {
+		idx := s.outboundsTbl.Selected()
+		if idx >= 0 && idx < len(s.snapshot.Outbounds) {
+			ob := s.snapshot.Outbounds[idx]
+			oldName := ob.Name
+			return window.ShowModal(newOutboundDetailModal(ob, ob.Name == s.snapshot.DefaultOutbound, func() window.Modal {
+				return newOutboundEditModal(false, ob, func(updated trectacore.OutboundConfig) error {
+					next := cloneSnapshot(s.snapshot)
+					next.Outbounds[idx] = updated
+					if next.DefaultOutbound == oldName {
+						next.DefaultOutbound = updated.Name
+					}
+					for i := range next.Routes {
+						if next.Routes[i].Outbound == oldName {
+							next.Routes[i].Outbound = updated.Name
+						}
+					}
+					return s.applyPatch(next)
+				})
+			}))
+		}
+		return nil
+	}
+	idx := s.routesTbl.Selected()
+	if idx >= 0 && idx < len(s.snapshot.Routes) {
+		r := s.snapshot.Routes[idx]
+		return window.ShowModal(newRouteDetailModal(idx, r, func() window.Modal {
+			return newRouteEditModal(false, r, collectOutboundChoices(s.snapshot), func(updated trectacore.RouteConfig) error {
+				next := cloneSnapshot(s.snapshot)
+				next.Routes[idx] = updated
+				return s.applyPatch(next)
+			})
+		}))
+	}
+	return nil
+}
+
+func (s *routesScreen) Init() tea.Cmd { return nil }
+
+func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.Key.IsRelease() {
+			return s, nil
+		}
+		tbl := s.activeTable()
+		switch msg.Key.Type {
+		case input.KeyEnter:
+			if cmd := s.openSelectedDetail(); cmd != nil {
+				return s, cmd
+			}
+		case input.KeyDelete:
+			s.deleteFocused()
+		case input.KeySpace:
+			s.setDefaultSelectedOutbound()
+		case input.KeyUp:
+			if msg.Key.HasShift() && s.focusedPanel == 2 {
+				s.moveFocusedRoute(-1)
+			} else {
+				tbl.ScrollUp(1)
+			}
+		case input.KeyDown:
+			if msg.Key.HasShift() && s.focusedPanel == 2 {
+				s.moveFocusedRoute(1)
+			} else {
+				tbl.ScrollDown(1)
+			}
+		case input.KeyPgUp:
+			tbl.ScrollUp(10)
+		case input.KeyPgDown:
+			tbl.ScrollDown(10)
+		case input.KeyRune:
+			switch msg.Key.Rune {
+			case 'k':
+				tbl.ScrollUp(1)
+			case 'j':
+				tbl.ScrollDown(1)
+			case 'K':
+				s.moveFocusedRoute(-1)
+			case 'J':
+				s.moveFocusedRoute(1)
+			case 'e':
+				if m := s.openEditorForFocused(); m != nil {
+					return s, window.ShowModal(m)
+				}
+			case 'a', 'n':
+				if m := s.openAddModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
+			case 'x':
+				s.deleteFocused()
+			case '*':
+				s.setDefaultSelectedOutbound()
+			case 't':
+				if s.focusedPanel == 0 {
+					s.toggleSSRFPrivate()
+				}
+			case 'o':
+				if s.focusedPanel == 1 {
+					s.focusedPanel = 2
+				} else {
+					s.focusedPanel = 1
+				}
+			case 'p':
+				s.focusedPanel = (s.focusedPanel + 1) % 3
+			case 'r':
+				if s.onRefresh != nil {
+					s.onRefresh()
+				}
+			case 'w':
+				if s.onSave != nil {
+					path, err := s.onSave()
+					if err != nil {
+						s.loadErr = err.Error()
+						s.statusNote = ""
+					} else {
+						s.loadErr = ""
+						if path != "" {
+							s.statusNote = "Saved: " + path
+						} else {
+							s.statusNote = "Saved routes override"
+						}
+					}
+				}
+			case '{':
+				switch s.focusedPanel {
+				case 0:
+					s.ssrfHeight = clampInt(s.ssrfHeight-1, 3, 15)
+				case 1:
+					s.outboundsPct = clampInt(s.outboundsPct-4, 15, 80)
+				case 2:
+					s.outboundsPct = clampInt(s.outboundsPct+4, 15, 80)
+				}
+			case '}':
+				switch s.focusedPanel {
+				case 0:
+					s.ssrfHeight = clampInt(s.ssrfHeight+1, 3, 15)
+				case 1:
+					s.outboundsPct = clampInt(s.outboundsPct+4, 15, 80)
+				case 2:
+					s.outboundsPct = clampInt(s.outboundsPct-4, 15, 80)
+				}
+			case '0':
+				s.resetLayout()
+			case ',':
+				tbl.PrevCol()
+			case '.':
+				tbl.NextCol()
+			case '<':
+				tbl.ResizeActiveCol(-2)
+			case '>':
+				tbl.ResizeActiveCol(2)
+			case '=':
+				tbl.ResetCols()
+			}
+		}
+
+	case tea.MouseMsg:
+		if s.outboundsTbl.IsDraggingCol() {
+			s.outboundsTbl.HandleMouse(msg, s.lastObArea)
+			return s, nil
+		}
+		if s.routesTbl.IsDraggingCol() {
+			s.routesTbl.HandleMouse(msg, s.lastRtArea)
+			return s, nil
+		}
+		if s.panes.handleMouse(msg, func(d paneDivider, x, y int) {
+			switch d.id {
+			case "ssrf_ob":
+				s.ssrfHeight = clampInt(y-d.container.Y, 3, 15)
+			case "ob_rt":
+				remH := d.container.Height - s.ssrfHeight - 1
+				if remH > 0 {
+					pct := (y - (d.container.Y + s.ssrfHeight)) * 100 / remH
+					s.outboundsPct = clampInt(pct, 15, 80)
+				}
+			}
+		}) {
+			return s, nil
+		}
+
+		if handled, clickedRow := s.outboundsTbl.HandleMouse(msg, s.lastObArea); handled {
+			s.focusedPanel = 1
+			if clickedRow >= 0 && s.obDblClick.click(clickedRow) {
+				if cmd := s.openSelectedDetail(); cmd != nil {
+					return s, cmd
+				}
+			}
+			return s, nil
+		}
+
+		if handled, clickedRow := s.routesTbl.HandleMouse(msg, s.lastRtArea); handled {
+			s.focusedPanel = 2
+			if clickedRow >= 0 && s.rtDblClick.click(clickedRow) {
+				if cmd := s.openSelectedDetail(); cmd != nil {
+					return s, cmd
+				}
+			}
+			return s, nil
+		}
+
+	case routesMsg:
+		if msg.err != "" {
+			s.loadErr = msg.err
+		} else {
+			s.loadErr = ""
+			s.snapshot = msg.routes
+			s.outboundsTbl.SetTotalRows(len(s.snapshot.Outbounds))
+			s.routesTbl.SetTotalRows(len(s.snapshot.Routes))
+		}
+	}
+	return s, nil
+}
+
+func (s *routesScreen) View(f *tea.Frame) {
+	area := frameArea(f)
+	if area.IsEmpty() {
+		return
+	}
+
+	rows := layout.SplitVertical(area,
+		layout.Fixed(s.ssrfHeight),
+		layout.Percent(s.outboundsPct),
+		layout.Flex(1),
+		layout.Fixed(1),
+	)
+
+	s.panes.resetDividers()
+	div1 := paneDivider{
+		id:          "ssrf_ob",
+		orientation: dividerHorizontal,
+		rect:        buffer.NewRect(area.X, rows[1].Y, area.Width, 1),
+		container:   area,
+	}
+	div2 := paneDivider{
+		id:          "ob_rt",
+		orientation: dividerHorizontal,
+		rect:        buffer.NewRect(area.X, rows[2].Y, area.Width, 1),
+		container:   area,
+	}
+	s.panes.addDivider(div1)
+	s.panes.addDivider(div2)
+
+	// SSRF summary box
+	ssrfBorder := cell.ColorHex("#00FF88")
+	if s.focusedPanel == 0 {
+		ssrfBorder = cell.ColorHex("#00FFAA")
+	}
+	ssrfBox := style.NewStyle().
+		Border(style.BorderRounded).
+		BorderForeground(ssrfBorder)
+	ssrfBox.Draw(f.Buffer, rows[0], " SSRF & Policy ")
+	ssrfInner := rows[0].Inset(1, 1)
+	if !ssrfInner.IsEmpty() {
+		denyPriv := "disabled"
+		denyColor := cell.ColorHex("#FFB86C")
+		if s.snapshot.SSRF.DenyPrivateNetworks {
+			denyPriv = "enabled"
+			denyColor = cell.ColorHex("#00FF88")
+		}
+		line1 := fmt.Sprintf("DenyPrivateNetworks: %s  |  DefaultOutbound: %s", denyPriv, emptyDash(s.snapshot.DefaultOutbound))
+		f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y, line1, denyColor, cell.DefaultColor(), 0)
+		if ssrfInner.Height > 1 {
+			line2 := fmt.Sprintf("AllowCIDRs: [%s]  |  DenyCIDRs: [%s]",
+				strings.Join(s.snapshot.SSRF.AllowCIDRs, ", "),
+				strings.Join(s.snapshot.SSRF.DenyCIDRs, ", "))
+			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+1, line2, cell.ColorHex("#D0D0E0"), cell.DefaultColor(), 0)
+		}
+		if s.loadErr != "" && ssrfInner.Height > 2 {
+			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+2, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
+		} else if s.statusNote != "" && ssrfInner.Height > 2 {
+			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+2, s.statusNote, cell.ColorHex("#00FF88"), cell.DefaultColor(), 0)
+		}
+	}
+
+	// Outbounds & Pools
+	obBorder := cell.ColorHex("#7D56F4")
+	if s.focusedPanel == 1 {
+		obBorder = cell.ColorHex("#00FFAA")
+	}
+	obBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(obBorder)
+	obBox.Draw(f.Buffer, rows[1], " Outbounds & Pools (* = default) ")
+	s.lastObArea = rows[1].Inset(1, 1)
+	if !s.lastObArea.IsEmpty() {
+		s.outboundsTbl.Draw(f.Buffer, s.lastObArea)
+	}
+
+	// Routes
+	rtBorder := cell.ColorHex("#7D56F4")
+	if s.focusedPanel == 2 {
+		rtBorder = cell.ColorHex("#00FFAA")
+	}
+	rtBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(rtBorder)
+	rtBox.Draw(f.Buffer, rows[2], " Routing Rules ")
+	s.lastRtArea = rows[2].Inset(1, 1)
+	if !s.lastRtArea.IsEmpty() {
+		s.routesTbl.Draw(f.Buffer, s.lastRtArea)
+	}
+
+	if s.panes.isDragging("ssrf_ob") {
+		drawDividerHighlight(f.Buffer, div1)
+	}
+	if s.panes.isDragging("ob_rt") {
+		drawDividerHighlight(f.Buffer, div2)
+	}
+
+	footerText := " Enter:Info | E:Edit | A:Add | X:Del | W:Save | *:Def | K/J:Move | P:Pane | </>:Col | {/}:H | /:Omni"
+	f.Buffer.SetString(rows[3].X, rows[3].Y, footerText, cell.Color256(245), cell.Color256(234), 0)
+}
+
+func formatSubjectOrProcess(m trectacore.MatchRule) string {
+	var parts []string
+	if len(m.Subjects) > 0 {
+		parts = append(parts, strings.Join(m.Subjects, ","))
+	}
+	if len(m.ProcessNames) > 0 {
+		parts = append(parts, "proc:"+strings.Join(m.ProcessNames, ","))
+	}
+	if len(parts) == 0 {
+		return "*"
+	}
+	return strings.Join(parts, " ")
+}
+
+func joinOrAny(items []string) string {
+	if len(items) == 0 {
+		return "*"
+	}
+	return strings.Join(items, ",")
+}
+
+func formatDomains(m trectacore.MatchRule) string {
+	var parts []string
+	if len(m.ExactDomains) > 0 {
+		parts = append(parts, "="+strings.Join(m.ExactDomains, ","))
+	}
+	if len(m.DomainSuffix) > 0 {
+		parts = append(parts, "*"+strings.Join(m.DomainSuffix, ","))
+	}
+	if len(m.DomainRegex) > 0 {
+		parts = append(parts, "re:"+strings.Join(m.DomainRegex, ","))
+	}
+	if len(m.URLRegex) > 0 {
+		parts = append(parts, "url:"+strings.Join(m.URLRegex, ","))
+	}
+	if len(parts) == 0 {
+		return "*"
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatPortsMethods(m trectacore.MatchRule) string {
+	var parts []string
+	if len(m.Ports) > 0 {
+		ps := make([]string, 0, len(m.Ports))
+		for _, p := range m.Ports {
+			ps = append(ps, fmt.Sprintf("%d", p))
+		}
+		parts = append(parts, strings.Join(ps, ","))
+	}
+	if len(m.Methods) > 0 {
+		parts = append(parts, strings.Join(m.Methods, ","))
+	}
+	if len(parts) == 0 {
+		return "*"
+	}
+	return strings.Join(parts, " ")
+}
+
+func emptyDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}

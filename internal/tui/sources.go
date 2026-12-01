@@ -1,0 +1,405 @@
+package tui
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/baibeicha/flecta/events"
+	fgui "github.com/baibeicha/flecta/goatui"
+	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/pipeline"
+)
+
+// DataSource abstracts telemetry, routes, and reload operations for the TUI
+// across in-process (`trecta start`) and remote (`trecta tui`) modes.
+type DataSource interface {
+	Label() string
+	Start(ctx context.Context, sender fgui.Sender) error
+	Stop()
+	Refresh(ctx context.Context, sender fgui.Sender)
+	Reload(ctx context.Context) error
+	UpdateRoutes(ctx context.Context, patch daemon.RoutesSnapshot) error
+	SaveRoutes(ctx context.Context) (string, error)
+	SetSysProxy(ctx context.Context, enable bool) (bool, error)
+}
+
+// DirectSource reads telemetry directly from an in-process *daemon.Daemon and
+// bridges pipeline.TrafficEvent messages from *events.Bus via fgui.Bridge.
+type DirectSource struct {
+	daemon *daemon.Daemon
+	bus    *events.Bus
+
+	mu     sync.Mutex
+	sub    *events.Subscription
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewDirectSource constructs an in-process DataSource.
+func NewDirectSource(d *daemon.Daemon, bus *events.Bus) *DirectSource {
+	return &DirectSource{daemon: d, bus: bus}
+}
+
+func (s *DirectSource) Label() string { return "in-process" }
+
+func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
+	if s.bus != nil && sender != nil {
+		sub, err := fgui.Bridge[pipeline.TrafficEvent](s.bus, sender, func(ev pipeline.TrafficEvent) tea.Msg {
+			return trafficEventMsg{ev: ev}
+		})
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.sub = sub
+		s.mu.Unlock()
+	}
+
+	s.Refresh(ctx, sender)
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				if sender != nil && s.daemon != nil {
+					sender.Send(statusMsg{snap: s.daemon.Snapshot()})
+					sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (s *DirectSource) Stop() {
+	s.mu.Lock()
+	sub := s.sub
+	cancel := s.cancel
+	s.sub = nil
+	s.cancel = nil
+	s.mu.Unlock()
+
+	if sub != nil {
+		_ = sub.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+}
+
+func (s *DirectSource) Refresh(_ context.Context, sender fgui.Sender) {
+	if sender == nil || s.daemon == nil {
+		return
+	}
+	sender.Send(statusMsg{snap: s.daemon.Snapshot()})
+	sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
+	if eng := s.daemon.Engine(); eng != nil {
+		sender.Send(trafficSnapshotMsg{events: eng.RecentEvents(200)})
+	}
+}
+
+func (s *DirectSource) Reload(_ context.Context) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ReloadFromFile()
+}
+
+func (s *DirectSource) UpdateRoutes(_ context.Context, patch daemon.RoutesSnapshot) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ApplyRoutesUpdate(patch)
+}
+
+func (s *DirectSource) SaveRoutes(_ context.Context) (string, error) {
+	if s.daemon == nil {
+		return "", fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SaveRoutesOverride()
+}
+
+func (s *DirectSource) SetSysProxy(_ context.Context, enable bool) (bool, error) {
+	if s.daemon == nil {
+		return false, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ToggleSysProxy(enable)
+}
+
+// RemoteSource connects to a running trecta Control API over HTTP + SSE.
+type RemoteSource struct {
+	controlURL string
+	client     *http.Client
+	streamCli  *http.Client
+
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// NewRemoteSource constructs a remote Control API DataSource.
+func NewRemoteSource(controlURL string) *RemoteSource {
+	if controlURL == "" {
+		controlURL = "http://127.0.0.1:9091"
+	}
+	return &RemoteSource{
+		controlURL: strings.TrimRight(controlURL, "/"),
+		client:     &http.Client{Timeout: 1500 * time.Millisecond},
+		streamCli:  &http.Client{},
+	}
+}
+
+func (s *RemoteSource) Label() string { return s.controlURL }
+
+func (s *RemoteSource) Start(ctx context.Context, sender fgui.Sender) error {
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.cancel = cancel
+	s.mu.Unlock()
+
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		s.Refresh(runCtx, sender)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				s.pollStatusAndRoutes(runCtx, sender)
+			}
+		}
+	}()
+
+	go func() {
+		defer s.wg.Done()
+		s.streamLoop(runCtx, sender)
+	}()
+
+	return nil
+}
+
+func (s *RemoteSource) Stop() {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.cancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.wg.Wait()
+}
+
+func (s *RemoteSource) Refresh(ctx context.Context, sender fgui.Sender) {
+	if sender == nil {
+		return
+	}
+	s.pollStatusAndRoutes(ctx, sender)
+
+	reqCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	var conns struct {
+		Events []pipeline.TrafficEvent `json:"events"`
+	}
+	if err := s.getJSON(reqCtx, "/api/v1/connections?limit=200", &conns); err == nil {
+		sender.Send(trafficSnapshotMsg{events: conns.Events})
+	}
+}
+
+func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Sender) {
+	if sender == nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+
+	var snap trectacore.StatsSnapshot
+	if err := s.getJSON(reqCtx, "/api/v1/status", &snap); err != nil {
+		sender.Send(statusMsg{err: err.Error()})
+		return
+	}
+	sender.Send(statusMsg{snap: snap})
+
+	var routes daemon.RoutesSnapshot
+	if err := s.getJSON(reqCtx, "/api/v1/routes", &routes); err != nil {
+		sender.Send(routesMsg{err: err.Error()})
+		return
+	}
+	sender.Send(routesMsg{routes: routes})
+}
+
+func (s *RemoteSource) Reload(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/reload", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (s *RemoteSource) UpdateRoutes(ctx context.Context, patch daemon.RoutesSnapshot) error {
+	data, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/routes", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func (s *RemoteSource) SaveRoutes(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/routes/save", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Path string `json:"path"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Path, nil
+}
+
+func (s *RemoteSource) SetSysProxy(ctx context.Context, enable bool) (bool, error) {
+	payload, _ := json.Marshal(map[string]bool{"enabled": enable})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/sysproxy", bytes.NewReader(payload))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var out struct {
+		Enabled bool `json:"enabled"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.Enabled, nil
+}
+
+func (s *RemoteSource) streamLoop(ctx context.Context, sender fgui.Sender) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = s.consumeSSE(ctx, sender)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *RemoteSource) consumeSSE(ctx context.Context, sender fgui.Sender) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.controlURL+"/api/v1/stream", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := s.streamCli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var eventName string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			eventName = ""
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if eventName == "" || eventName == "traffic" {
+				var ev pipeline.TrafficEvent
+				if err := json.Unmarshal([]byte(data), &ev); err == nil && sender != nil {
+					sender.Send(trafficEventMsg{ev: ev})
+				}
+			}
+		}
+	}
+	return scanner.Err()
+}
+
+func (s *RemoteSource) getJSON(ctx context.Context, path string, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.controlURL+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(dst)
+}

@@ -1,0 +1,336 @@
+package tui
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	fgui "github.com/baibeicha/flecta/goatui"
+	"github.com/baibeicha/goatui"
+	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/goatui/pkg/window"
+	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/flecta/events"
+)
+
+const (
+	TabTraffic = "traffic"
+	TabRoutes  = "routes"
+)
+
+// Dashboard implements fgui.TabProvider and coordinates trecta's Traffic,
+// Routes & Pools, and Omnibar screens inside a flecta/goatui Host.
+type Dashboard struct {
+	source DataSource
+	sender fgui.Sender
+
+	traffic *trafficScreen
+	routes  *routesScreen
+
+	mu  sync.Mutex
+	app *goatui.App
+}
+
+// NewDashboard constructs a Dashboard backed by source and sender.
+func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
+	d := &Dashboard{
+		source: source,
+		sender: sender,
+	}
+	refresh := func() {
+		if d.source != nil && d.sender != nil {
+			go d.source.Refresh(context.Background(), d.sender)
+		}
+	}
+	d.traffic = newTrafficScreen(source.Label(), refresh)
+	d.routes = newRoutesScreen(refresh, func(patch daemon.RoutesSnapshot) error {
+		if d.source == nil {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := d.source.UpdateRoutes(ctx, patch); err != nil {
+			d.mu.Lock()
+			app := d.app
+			d.mu.Unlock()
+			if app != nil {
+				app.ToastError("Update failed", err.Error())
+			}
+			return err
+		}
+		if d.sender != nil {
+			go d.source.Refresh(context.Background(), d.sender)
+		}
+		d.mu.Lock()
+		app := d.app
+		d.mu.Unlock()
+		if app != nil {
+			app.ToastSuccess("Routes updated", "Configuration applied live")
+		}
+		return nil
+	})
+	d.routes.SetSaveHandler(func() (string, error) {
+		if d.source == nil {
+			return "", nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		path, err := d.source.SaveRoutes(ctx)
+		d.mu.Lock()
+		app := d.app
+		d.mu.Unlock()
+		if err != nil {
+			if app != nil {
+				app.ToastError("Save failed", err.Error())
+			}
+			return "", err
+		}
+		if d.sender != nil {
+			go d.source.Refresh(context.Background(), d.sender)
+		}
+		if app != nil {
+			desc := "Saved routes override"
+			if path != "" {
+				desc = path
+			}
+			app.ToastSuccess("Routes saved", desc)
+		}
+		return path, nil
+	})
+	return d
+}
+
+// NewDirectDashboard constructs a Dashboard for `trecta start` using the
+// in-process *daemon.Daemon and *events.Bus.
+func NewDirectDashboard(d *daemon.Daemon, bus *events.Bus, sender fgui.Sender) *Dashboard {
+	return NewDashboard(NewDirectSource(d, bus), sender)
+}
+
+// RegisterTabs implements fgui.TabProvider.
+func (d *Dashboard) RegisterTabs(app *goatui.App) {
+	d.mu.Lock()
+	d.app = app
+	d.mu.Unlock()
+
+	app.AddTabScreen(TabTraffic, "Traffic", d.traffic)
+	app.AddTabScreen(TabRoutes, "Routes & Pools", d.routes)
+
+	app.SetStatus("trecta", d.source.Label())
+	app.OnKeyRune('/', func() {
+		d.OpenOmnibar()
+	})
+	app.OnKey(input.KeyF2, func() {
+		d.OpenOmnibar()
+	})
+}
+
+// Init implements flecta lifecycle initialization by starting the DataSource.
+func (d *Dashboard) Init(ctx context.Context) error {
+	if d.source == nil {
+		return nil
+	}
+	return d.source.Start(ctx, d.sender)
+}
+
+// Shutdown implements flecta lifecycle shutdown by stopping the DataSource.
+func (d *Dashboard) Shutdown(context.Context) error {
+	if d.source != nil {
+		d.source.Stop()
+	}
+	return nil
+}
+
+// ClearTraffic clears the buffered traffic events in the Traffic tab.
+func (d *Dashboard) ClearTraffic() {
+	if d.sender != nil {
+		d.sender.Send(clearTrafficMsg{})
+	}
+}
+
+// OpenOmnibar opens the global command palette modal.
+func (d *Dashboard) OpenOmnibar() {
+	d.mu.Lock()
+	app := d.app
+	d.mu.Unlock()
+	if app == nil {
+		return
+	}
+
+	toggleSysEnable := true
+	sysTitle := "Enable Windows System Proxy"
+	if d.routes != nil && d.routes.snapshot.SysProxy {
+		toggleSysEnable = false
+		sysTitle = "Disable Windows System Proxy"
+	}
+
+	items := []window.OmniItem{
+		{
+			Title:       "Switch to Traffic",
+			Description: "Show live proxied traffic and engine counters",
+			Route:       "/traffic",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabTraffic)
+				return nil
+			},
+		},
+		{
+			Title:       "Switch to Routes & Pools",
+			Description: "Inspect routing rules, SSRF policy, and outbound pools",
+			Route:       "/routes",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				return nil
+			},
+		},
+		{
+			Title:       "Switch to Inspector",
+			Description: "Open flecta Inspector (logs, health, metrics)",
+			Route:       fgui.DefaultInspectorRoute,
+			Action: func() tea.Cmd {
+				app.SetActiveTab(fgui.DefaultInspectorTabID)
+				return nil
+			},
+		},
+		{
+			Title:       "Reload Config",
+			Description: "Reload trectacore routing and SSRF configuration",
+			Action: func() tea.Cmd {
+				return d.reloadCmd(app)
+			},
+		},
+		{
+			Title:       sysTitle,
+			Description: "Toggle OS WinINET / system proxy configuration live",
+			Action: func() tea.Cmd {
+				return d.toggleSysProxyCmd(app, toggleSysEnable)
+			},
+		},
+		{
+			Title:       "Add Routing Rule",
+			Description: "Create a new host/process/regex routing rule on Routes & Pools",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes == nil {
+					return nil
+				}
+				return window.ShowModal(d.routes.openAddRuleModal())
+			},
+		},
+		{
+			Title:       "Add Outbound / Pool / Chain",
+			Description: "Create a new upstream outbound transport on Routes & Pools",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes == nil {
+					return nil
+				}
+				return window.ShowModal(d.routes.openAddOutboundModal())
+			},
+		},
+		{
+			Title:       "Edit SSRF & Default Policy",
+			Description: "Edit private network blocking, allow/deny CIDRs, and default outbound",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes == nil {
+					return nil
+				}
+				return window.ShowModal(d.routes.openSSRFModal())
+			},
+		},
+		{
+			Title:       "Save Routes Override",
+			Description: "Persist live routes, outbounds, and SSRF policy to sidecar JSON",
+			Action: func() tea.Cmd {
+				return d.saveRoutesCmd(app)
+			},
+		},
+		{
+			Title:       "Reset Layout & Columns",
+			Description: "Restore default panel split ratios and column widths",
+			Action: func() tea.Cmd {
+				if d.routes != nil {
+					d.routes.resetLayout()
+				}
+				if d.traffic != nil {
+					_, _ = d.traffic.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '0'}})
+				}
+				return nil
+			},
+		},
+		{
+			Title:       "Clear Traffic Buffer",
+			Description: "Clear buffered rows from the Traffic table",
+			Action: func() tea.Cmd {
+				d.ClearTraffic()
+				return nil
+			},
+		},
+		{
+			Title:       "Refresh Telemetry",
+			Description: "Refresh status, routes, and recent connections",
+			Action: func() tea.Cmd {
+				if d.source != nil && d.sender != nil {
+					go d.source.Refresh(context.Background(), d.sender)
+				}
+				return nil
+			},
+		},
+	}
+
+	app.CustomModal(newOmnibarModal(items, app.ActiveTab()))
+}
+
+func (d *Dashboard) toggleSysProxyCmd(app *goatui.App, enable bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		active, err := d.source.SetSysProxy(ctx, enable)
+		if err != nil {
+			app.ToastError("System proxy failed", err.Error())
+			return nil
+		}
+		d.source.Refresh(ctx, d.sender)
+		state := "disabled"
+		if active {
+			state = "enabled"
+		}
+		app.ToastSuccess("System proxy "+state, "OS proxy configuration updated")
+		return nil
+	}
+}
+
+func (d *Dashboard) saveRoutesCmd(app *goatui.App) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		path, err := d.source.SaveRoutes(ctx)
+		if err != nil {
+			app.ToastError("Save failed", err.Error())
+			return nil
+		}
+		d.source.Refresh(ctx, d.sender)
+		desc := "Saved non-secret routes override"
+		if path != "" {
+			desc = path
+		}
+		app.ToastSuccess("Routes saved", desc)
+		return nil
+	}
+}
+
+func (d *Dashboard) reloadCmd(app *goatui.App) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		err := d.source.Reload(ctx)
+		if err != nil {
+			app.ToastError("Reload failed", err.Error())
+			return reloadResultMsg{err: err}
+		}
+		d.source.Refresh(ctx, d.sender)
+		app.ToastSuccess("Config reloaded", "Active routes and policies updated")
+		return reloadResultMsg{}
+	}
+}
