@@ -1,0 +1,154 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/baibeicha/flecta"
+	"github.com/baibeicha/flecta/events"
+	"github.com/baibeicha/flecta/web"
+	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/pipeline"
+)
+
+func TestDaemonFlectaLifecycleAndControlAPI(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "pong")
+	}))
+	defer target.Close()
+
+	cfg := trectacore.DefaultConfig()
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() {
+		_ = app.Close(context.Background())
+	}()
+
+	d, err := app.Container().Resolve[*Daemon]()
+	if err != nil {
+		t.Fatalf("Resolve Daemon: %v", err)
+	}
+	srv, err := app.Container().Resolve[*web.Server]()
+	if err != nil {
+		t.Fatalf("Resolve web.Server: %v", err)
+	}
+	bus, err := app.Container().Resolve[*events.Bus]()
+	if err != nil {
+		t.Fatalf("Resolve events.Bus: %v", err)
+	}
+
+	var received atomic.Int64
+	if _, err := bus.Subscribe(func(_ context.Context, ev pipeline.TrafficEvent) error {
+		if ev.StatusCode == http.StatusOK {
+			received.Add(1)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("bus.Subscribe: %v", err)
+	}
+
+	proxyURL, _ := url.Parse("http://profile~dev@" + d.Addr())
+	proxyClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+	}
+	resp, err := proxyClient.Get(target.URL)
+	if err != nil {
+		t.Fatalf("proxied request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// Verify Control API reports the proxied request.
+	apiResp, err := http.Get("http://" + srv.Addr() + "/api/v1/status")
+	if err != nil {
+		t.Fatalf("Control API status failed: %v", err)
+	}
+	defer apiResp.Body.Close()
+	if apiResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected Control API status: %d", apiResp.StatusCode)
+	}
+
+	var snap trectacore.StatsSnapshot
+	if err := json.NewDecoder(apiResp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if snap.TotalRequests != 1 {
+		t.Fatalf("expected TotalRequests=1, got %+v", snap)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for received.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if received.Load() == 0 {
+		t.Fatal("expected TrafficEvent to be bridged into flecta/events bus")
+	}
+
+	// Verify GET /api/v1/routes returns SSRF and outbound settings.
+	routesResp, err := http.Get("http://" + srv.Addr() + "/api/v1/routes")
+	if err != nil {
+		t.Fatalf("GET /api/v1/routes failed: %v", err)
+	}
+	defer routesResp.Body.Close()
+	if routesResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected /api/v1/routes status: %d", routesResp.StatusCode)
+	}
+	var routesSnap RoutesSnapshot
+	if err := json.NewDecoder(routesResp.Body).Decode(&routesSnap); err != nil {
+		t.Fatalf("decode routes snapshot: %v", err)
+	}
+	if routesSnap.DefaultOutbound != "direct" || len(routesSnap.SSRF.AllowCIDRs) != 1 {
+		t.Fatalf("unexpected routes snapshot: %+v", routesSnap)
+	}
+
+	// Verify ReloadConfig and POST /api/v1/reload.
+	nextCfg := trectacore.DefaultConfig()
+	nextCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	nextCfg.Routes = []trectacore.RouteConfig{
+		{
+			Match:    trectacore.MatchRule{DomainSuffix: []string{".example.com"}},
+			Outbound: "direct",
+		},
+	}
+	payload, err := json.Marshal(nextCfg)
+	if err != nil {
+		t.Fatalf("marshal nextCfg: %v", err)
+	}
+	reloadResp, err := http.Post("http://"+srv.Addr()+"/api/v1/reload", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("POST /api/v1/reload failed: %v", err)
+	}
+	defer reloadResp.Body.Close()
+	if reloadResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected /api/v1/reload status: %d", reloadResp.StatusCode)
+	}
+	if d.Snapshot().ReloadCount != 1 {
+		t.Fatalf("expected ReloadCount=1, got %d", d.Snapshot().ReloadCount)
+	}
+	if got := d.RoutesInfo(); len(got.Routes) != 1 {
+		t.Fatalf("expected 1 route after reload, got %+v", got.Routes)
+	}
+}
