@@ -503,6 +503,56 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 	if !sh.includeObs {
 		t.Fatalf("expected 'o' key to toggle includeObs on shareScreen")
 	}
+
+	// 7. Traffic Engine Status shows live Proxy / Exit IP / Country / Ping from probeMsg.
+	var probeTriggered bool
+	ts.SetProbeHandler(func() { probeTriggered = true })
+	_, _ = ts.Update(probeMsg{probe: daemon.ProbeOverview{
+		Current: trectacore.ProbeResult{
+			Outbound:    "my-pool",
+			LatencyMS:   42,
+			OK:          true,
+			ExitIP:      "203.0.113.55",
+			Country:     "Germany",
+			CountryCode: "DE",
+			CheckedAt:   time.Now(),
+		},
+	}})
+	tBuf := buffer.NewBuffer(150, 32)
+	ts.View(&tea.Frame{Buffer: tBuf})
+	tOut := renderRectText(tBuf, 150, 32)
+	for _, want := range []string{"my-pool", "203.0.113.55", "Germany (DE)", "42 ms"} {
+		if !strings.Contains(tOut, want) {
+			t.Fatalf("expected Traffic hero card to render %q, got:\n%s", want, tOut)
+		}
+	}
+	_, _ = ts.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 't'}})
+	if !probeTriggered {
+		t.Fatalf("expected 't' key on Traffic screen to trigger onProbe")
+	}
+
+	// 8. Routes Outbounds table displays Ping column and triggers Benchmark on 'b'.
+	var benchTriggered bool
+	rs.SetBenchmarkHandler(func() { benchTriggered = true })
+	_, _ = rs.Update(routesMsg{routes: daemon.RoutesSnapshot{
+		DefaultOutbound: "direct",
+		Outbounds:       []trectacore.OutboundConfig{{Name: "direct", Type: "direct"}},
+	}})
+	_, _ = rs.Update(probeMsg{probe: daemon.ProbeOverview{
+		Outbounds: map[string]trectacore.ProbeResult{
+			"direct": {Outbound: "direct", OK: true, LatencyMS: 27, CheckedAt: time.Now()},
+		},
+	}})
+	rbuf2 := buffer.NewBuffer(140, 32)
+	rs.View(&tea.Frame{Buffer: rbuf2})
+	rOut2 := renderRectText(rbuf2, 140, 32)
+	if !strings.Contains(rOut2, "Ping") || !strings.Contains(rOut2, "27ms") {
+		t.Fatalf("expected Ping column and 27ms latency in Routes screen, got:\n%s", rOut2)
+	}
+	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'b'}})
+	if !benchTriggered {
+		t.Fatalf("expected 'b' key on Routes screen to trigger onBenchmark")
+	}
 }
 
 func fieldsToMap(fields []formField) map[string]formField {

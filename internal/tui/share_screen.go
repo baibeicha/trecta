@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
@@ -47,6 +48,11 @@ type shareScreen struct {
 
 	qrScrollX int
 	qrScrollY int
+
+	cachedQRURI   string
+	cachedQRLines []string
+	cachedQRW     int
+	cachedQRErr   string
 }
 
 func newShareScreen(fetchBundle func(host string) (share.Bundle, error)) *shareScreen {
@@ -443,6 +449,7 @@ func (s *shareScreen) View(f *tea.Frame) {
 		w := max(1, rInner.Width-2)
 		y := rInner.Y
 		if len(items) == 0 || s.selected < 0 || s.selected >= len(items) {
+			s.clearQRCache()
 			drawClippedLine(f.Buffer, x, y, w, "No shareable endpoints available.", cell.ColorHex("#A0A0B0"), cell.DefaultColor(), 0)
 		} else {
 			it := items[s.selected]
@@ -457,18 +464,15 @@ func (s *shareScreen) View(f *tea.Frame) {
 				y++
 			}
 
-			qrArt, err := share.RenderQRUnicode(it.URI)
-			if err != nil {
+			s.ensureQR(it.URI)
+			if s.cachedQRErr != "" {
 				if y < rInner.Bottom() {
-					drawClippedLine(f.Buffer, x, y, w, "QR unavailable: "+err.Error(), cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
+					drawClippedLine(f.Buffer, x, y, w, "QR unavailable: "+s.cachedQRErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
 				}
 			} else {
-				qrLines := strings.Split(strings.TrimRight(qrArt, "\n"), "\n")
+				qrLines := s.cachedQRLines
 				qrH := len(qrLines)
-				qrW := 0
-				if qrH > 0 {
-					qrW = len([]rune(qrLines[0]))
-				}
+				qrW := s.cachedQRW
 				availH := max(0, rInner.Bottom()-y)
 				maxScrollY := max(0, qrH-availH)
 				maxScrollX := max(0, qrW-w)
@@ -519,17 +523,66 @@ func (s *shareScreen) View(f *tea.Frame) {
 	drawFooterBar(f.Buffer, footerRect, footer)
 }
 
+func (s *shareScreen) ensureQR(uri string) {
+	if uri == s.cachedQRURI && (len(s.cachedQRLines) > 0 || s.cachedQRErr != "") {
+		return
+	}
+	s.cachedQRURI = uri
+	s.cachedQRLines, s.cachedQRW, s.cachedQRErr = qrArtLines(uri)
+}
+
+func (s *shareScreen) clearQRCache() {
+	s.cachedQRURI = ""
+	s.cachedQRLines = nil
+	s.cachedQRW = 0
+	s.cachedQRErr = ""
+}
+
+// qrArtLines encodes uri into cached Unicode half-block QR rows and rune width.
+func qrArtLines(uri string) (lines []string, width int, errMsg string) {
+	qrArt, err := share.RenderQRUnicode(uri)
+	if err != nil {
+		return nil, 0, err.Error()
+	}
+	trimmed := strings.TrimRight(qrArt, "\n")
+	if trimmed == "" {
+		return nil, 0, "empty QR output"
+	}
+	lines = strings.Split(trimmed, "\n")
+	return lines, utf8.RuneCountInString(lines[0]), ""
+}
+
 func sliceRunesRaw(s string, offset, maxW int) string {
 	if maxW <= 0 || s == "" {
-		return ""
-	}
-	rs := []rune(s)
-	if offset >= len(rs) {
 		return ""
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	end := min(len(rs), offset+maxW)
-	return string(rs[offset:end])
+	if offset == 0 && len(s) <= maxW {
+		return s
+	}
+	startByte := 0
+	if offset > 0 {
+		skipped := 0
+		for startByte < len(s) && skipped < offset {
+			_, size := utf8.DecodeRuneInString(s[startByte:])
+			startByte += size
+			skipped++
+		}
+		if startByte >= len(s) {
+			return ""
+		}
+	}
+	if len(s)-startByte <= maxW {
+		return s[startByte:]
+	}
+	endByte := startByte
+	taken := 0
+	for endByte < len(s) && taken < maxW {
+		_, size := utf8.DecodeRuneInString(s[endByte:])
+		endByte += size
+		taken++
+	}
+	return s[startByte:endByte]
 }

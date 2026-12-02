@@ -17,6 +17,7 @@ import (
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trecta/internal/share"
+	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -36,6 +37,10 @@ type DataSource interface {
 	SaveSettings(ctx context.Context) (string, error)
 	InstallCA(ctx context.Context) (string, error)
 	Share(ctx context.Context, host string) (share.Bundle, error)
+	ProbeNow(ctx context.Context, outbound string) (daemon.ProbeOverview, error)
+	BenchmarkOutbounds(ctx context.Context) ([]trectacore.ProbeResult, error)
+	UpdateSubscriptions(ctx context.Context, name string) ([]sub.Status, error)
+	SetSubscriptions(ctx context.Context, subs []trectacore.SubscriptionConfig, updateNow bool) ([]sub.Status, error)
 }
 
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
@@ -88,13 +93,15 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		var (
-			havePrev bool
-			lastSnap trectacore.StatsSnapshot
-			lastVer  uint64
+			havePrev     bool
+			lastSnap     trectacore.StatsSnapshot
+			lastVer      uint64
+			lastProbeVer uint64
 		)
 		if s.daemon != nil {
 			lastSnap = s.daemon.Snapshot()
 			lastVer = s.daemon.ConfigVersion()
+			lastProbeVer = s.daemon.ProbeVersion()
 			havePrev = true
 		}
 		for {
@@ -107,6 +114,7 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 				}
 				snap := s.daemon.Snapshot()
 				ver := s.daemon.ConfigVersion()
+				pVer := s.daemon.ProbeVersion()
 				if !havePrev || snap != lastSnap {
 					sender.Send(statusMsg{snap: snap})
 					lastSnap = snap
@@ -115,6 +123,14 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 					sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
 					sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
 					lastVer = ver
+				}
+				if !havePrev || pVer != lastProbeVer {
+					sender.Send(probeMsg{probe: s.daemon.ProbeInfo()})
+					if pVer != lastProbeVer {
+						sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
+						sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
+					}
+					lastProbeVer = pVer
 				}
 				havePrev = true
 			}
@@ -147,6 +163,7 @@ func (s *DirectSource) Refresh(_ context.Context, sender fgui.Sender) {
 	sender.Send(statusMsg{snap: s.daemon.Snapshot()})
 	sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
 	sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
+	sender.Send(probeMsg{probe: s.daemon.ProbeInfo()})
 	if eng := s.daemon.Engine(); eng != nil {
 		sender.Send(trafficSnapshotMsg{events: eng.RecentEvents(200)})
 	}
@@ -215,6 +232,35 @@ func (s *DirectSource) Share(_ context.Context, host string) (share.Bundle, erro
 	return share.BuildBundle(s.daemon.Config(), adminAddr, host), nil
 }
 
+func (s *DirectSource) ProbeNow(ctx context.Context, outbound string) (daemon.ProbeOverview, error) {
+	if s.daemon == nil {
+		return daemon.ProbeOverview{}, fmt.Errorf("no active daemon")
+	}
+	s.daemon.ProbeNow(ctx, outbound)
+	return s.daemon.ProbeInfo(), nil
+}
+
+func (s *DirectSource) BenchmarkOutbounds(ctx context.Context) ([]trectacore.ProbeResult, error) {
+	if s.daemon == nil {
+		return nil, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.BenchmarkAll(ctx), nil
+}
+
+func (s *DirectSource) UpdateSubscriptions(ctx context.Context, name string) ([]sub.Status, error) {
+	if s.daemon == nil {
+		return nil, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.UpdateSubscriptions(ctx, name)
+}
+
+func (s *DirectSource) SetSubscriptions(ctx context.Context, subs []trectacore.SubscriptionConfig, updateNow bool) ([]sub.Status, error) {
+	if s.daemon == nil {
+		return nil, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SetSubscriptions(ctx, subs, updateNow)
+}
+
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
 type RemoteSource struct {
 	controlURL string
@@ -229,6 +275,7 @@ type RemoteSource struct {
 	lastStatusErr   string
 	lastRoutesRaw   []byte
 	lastSettingsRaw []byte
+	lastProbeRaw    []byte
 }
 
 // NewRemoteSource constructs a remote Control API DataSource.
@@ -372,6 +419,22 @@ func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Send
 			sender.Send(settingsMsg{settings: settings})
 		}
 	}
+
+	probeRaw, err := s.getBytes(reqCtx, "/api/v1/probe")
+	if err == nil {
+		s.mu.Lock()
+		probeChanged := !bytes.Equal(probeRaw, s.lastProbeRaw)
+		if probeChanged {
+			s.lastProbeRaw = append(s.lastProbeRaw[:0], probeRaw...)
+		}
+		s.mu.Unlock()
+		if probeChanged {
+			var probe daemon.ProbeOverview
+			if err := json.Unmarshal(probeRaw, &probe); err == nil {
+				sender.Send(probeMsg{probe: probe})
+			}
+		}
+	}
 }
 
 func (s *RemoteSource) Reload(ctx context.Context) error {
@@ -434,6 +497,50 @@ func (s *RemoteSource) Share(ctx context.Context, host string) (share.Bundle, er
 	}
 	if err := s.getJSON(ctx, path, &out); err != nil {
 		return share.Bundle{}, err
+	}
+	return out, nil
+}
+
+func (s *RemoteSource) ProbeNow(ctx context.Context, outbound string) (daemon.ProbeOverview, error) {
+	var out daemon.ProbeOverview
+	path := "/api/v1/probe"
+	if strings.TrimSpace(outbound) != "" {
+		path += "?outbound=" + strings.TrimSpace(outbound)
+	}
+	if err := s.postJSON(ctx, path, nil, &out); err != nil {
+		return daemon.ProbeOverview{}, err
+	}
+	return out, nil
+}
+
+func (s *RemoteSource) BenchmarkOutbounds(ctx context.Context) ([]trectacore.ProbeResult, error) {
+	var out []trectacore.ProbeResult
+	if err := s.postJSON(ctx, "/api/v1/outbounds/test", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *RemoteSource) UpdateSubscriptions(ctx context.Context, name string) ([]sub.Status, error) {
+	var out []sub.Status
+	path := "/api/v1/subscriptions/update"
+	if strings.TrimSpace(name) != "" {
+		path += "?name=" + strings.TrimSpace(name)
+	}
+	if err := s.postJSON(ctx, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *RemoteSource) SetSubscriptions(ctx context.Context, subs []trectacore.SubscriptionConfig, updateNow bool) ([]sub.Status, error) {
+	var out []sub.Status
+	path := "/api/v1/subscriptions"
+	if updateNow {
+		path += "?update=1"
+	}
+	if err := s.postJSON(ctx, path, subs, &out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

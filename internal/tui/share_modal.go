@@ -18,6 +18,10 @@ type shareModal struct {
 	bundle share.Bundle
 	index  int
 	status string
+
+	cachedURI   string
+	cachedLines []string
+	cachedErr   string
 }
 
 func newShareModal(bundle share.Bundle) *shareModal {
@@ -120,6 +124,7 @@ func (m *shareModal) View(f *tea.Frame) {
 	}
 
 	if len(m.bundle.Links) == 0 {
+		m.clearQRCache()
 		if y+1 < maxY {
 			drawClippedLine(f.Buffer, x, y+1, w, "No shareable proxy listeners or outbounds configured.", cell.ColorHex("#A0A0B0"), cell.Color256(235), 0)
 		}
@@ -137,14 +142,21 @@ func (m *shareModal) View(f *tea.Frame) {
 			drawClippedLine(f.Buffer, x, y, w, item.URI, cell.ColorHex("#F0F0F5"), cell.Color256(235), 0)
 			y++
 		}
-		if qrArt, err := share.RenderQRUnicode(item.URI); err == nil && y < maxY {
+		m.ensureQR(item.URI)
+		if y < maxY {
 			y++
-			for _, line := range strings.Split(strings.TrimRight(qrArt, "\n"), "\n") {
-				if y >= maxY {
-					break
+			if m.cachedErr != "" {
+				if y < maxY {
+					drawClippedLine(f.Buffer, x, y, w, "QR unavailable: "+m.cachedErr, cell.ColorHex("#FF5555"), cell.Color256(235), 0)
 				}
-				f.Buffer.SetString(x, y, sliceRunesRaw(line, 0, w), cell.ColorHex("#FFFFFF"), cell.Color256(235), 0)
-				y++
+			} else {
+				for _, line := range m.cachedLines {
+					if y >= maxY {
+						break
+					}
+					f.Buffer.SetString(x, y, sliceRunesRaw(line, 0, w), cell.ColorHex("#FFFFFF"), cell.Color256(235), 0)
+					y++
+				}
 			}
 		}
 	}
@@ -154,4 +166,18 @@ func (m *shareModal) View(f *tea.Frame) {
 		footer = m.status
 	}
 	drawClippedLine(f.Buffer, x, maxY, w, footer, cell.ColorHex("#8892B0"), cell.Color256(235), 0)
+}
+
+func (m *shareModal) ensureQR(uri string) {
+	if uri == m.cachedURI && (len(m.cachedLines) > 0 || m.cachedErr != "") {
+		return
+	}
+	m.cachedURI = uri
+	m.cachedLines, _, m.cachedErr = qrArtLines(uri)
+}
+
+func (m *shareModal) clearQRCache() {
+	m.cachedURI = ""
+	m.cachedLines = nil
+	m.cachedErr = ""
 }

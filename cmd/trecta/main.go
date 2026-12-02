@@ -26,11 +26,13 @@ import (
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trecta/internal/share"
+	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trecta/internal/sysproxy"
 	"github.com/baibeicha/trecta/internal/tui"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/tun"
+	"github.com/baibeicha/trectacore/xtransports"
 )
 
 const version = "0.1.0-dev"
@@ -85,6 +87,21 @@ func main() {
 	case "share":
 		if err := runShare(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "share failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "sub":
+		if err := runSub(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "sub failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "import":
+		if err := runImport(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "import failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "probe":
+		if err := runProbe(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "probe failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "version", "-v", "--version":
@@ -574,6 +591,293 @@ func runShare(args []string) error {
 	return nil
 }
 
+func loadCLIConfig(cfgFlag, envFlag string) (string, *trectacore.Config, error) {
+	resolved, hasConfig := config.ResolvePath(cfgFlag)
+	if _, _, err := config.LoadDotEnv(envFlag, resolved); err != nil {
+		return resolved, nil, err
+	}
+	if !hasConfig {
+		return resolved, trectacore.DefaultConfig(), nil
+	}
+	cfg, err := config.Load(resolved)
+	return resolved, cfg, err
+}
+
+func runSub(args []string) error {
+	subCmd := "list"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subCmd = args[0]
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet("sub", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
+	envPath := fs.String("env", "", "path to .env file")
+	name := fs.String("name", "sub-1", "subscription name")
+	interval := fs.Duration("interval", time.Hour, "auto-update interval (0 = manual)")
+	prefix := fs.String("prefix", "", "optional outbound name prefix")
+	insecure := fs.Bool("insecure", false, "skip TLS certificate verification for subscription URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolved, cfg, err := loadCLIConfig(*cfgPath, *envPath)
+	if err != nil {
+		return err
+	}
+
+	switch subCmd {
+	case "list", "ls":
+		if len(cfg.Subscriptions) == 0 {
+			fmt.Println("No subscriptions configured.")
+			return nil
+		}
+		for _, sc := range cfg.Subscriptions {
+			fmt.Printf("- %s  enabled=%v  interval=%s  url=%s\n", sc.Name, sc.Enabled, sc.UpdateInterval, sc.URL)
+		}
+		return nil
+
+	case "add":
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return errors.New("usage: trecta sub add [--name sub-1] [--interval 1h] <url>")
+		}
+		item := trectacore.SubscriptionConfig{
+			Name:               strings.TrimSpace(*name),
+			URL:                strings.TrimSpace(rest[0]),
+			Enabled:            true,
+			UpdateInterval:     *interval,
+			TagPrefix:          strings.TrimSpace(*prefix),
+			InsecureSkipVerify: *insecure,
+		}
+		replaced := false
+		for i := range cfg.Subscriptions {
+			if cfg.Subscriptions[i].Name == item.Name {
+				cfg.Subscriptions[i] = item
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			cfg.Subscriptions = append(cfg.Subscriptions, item)
+		}
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+		ov := config.RoutesOverride{
+			DefaultOutbound: cfg.DefaultOutbound,
+			SSRF:            &cfg.SSRF,
+			Routes:          cfg.Routes,
+			Outbounds:       cfg.Outbounds,
+			DNS:             &cfg.DNS,
+			LatencyTest:     &cfg.LatencyTest,
+			Subscriptions:   cfg.Subscriptions,
+		}
+		if err := config.SaveRoutesOverride(resolved, ov); err != nil {
+			return err
+		}
+		fmt.Printf("Saved subscription %q (%s) to %s\n", item.Name, item.URL, config.OverridePath(resolved))
+		return nil
+
+	case "remove", "rm", "del":
+		targetName := strings.TrimSpace(*name)
+		if rest := fs.Args(); len(rest) > 0 {
+			targetName = strings.TrimSpace(rest[0])
+		}
+		filtered := make([]trectacore.SubscriptionConfig, 0, len(cfg.Subscriptions))
+		for _, sc := range cfg.Subscriptions {
+			if sc.Name != targetName {
+				filtered = append(filtered, sc)
+			}
+		}
+		cfg.Subscriptions = filtered
+		ov := config.RoutesOverride{
+			DefaultOutbound: cfg.DefaultOutbound,
+			SSRF:            &cfg.SSRF,
+			Routes:          cfg.Routes,
+			Outbounds:       cfg.Outbounds,
+			DNS:             &cfg.DNS,
+			LatencyTest:     &cfg.LatencyTest,
+			Subscriptions:   cfg.Subscriptions,
+		}
+		if err := config.SaveRoutesOverride(resolved, ov); err != nil {
+			return err
+		}
+		fmt.Printf("Removed subscription %q from %s\n", targetName, config.OverridePath(resolved))
+		return nil
+
+	case "update", "sync":
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		total := 0
+		for _, sc := range cfg.Subscriptions {
+			if !sc.Enabled {
+				continue
+			}
+			raw, err := sub.FetchURL(ctx, nil, sc.URL, sc.InsecureSkipVerify)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[%s] fetch failed: %v\n", sc.Name, err)
+				continue
+			}
+			parsed, err := sub.Parse(raw, "")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[%s] parse failed: %v\n", sc.Name, err)
+				continue
+			}
+			names := sub.MergeOutboundsWithPrefix(cfg, sc.Name, sc.TagPrefix, parsed.Outbounds)
+			total += len(names)
+			fmt.Printf("[%s] imported %d outbounds\n", sc.Name, len(names))
+		}
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+		ov := config.RoutesOverride{
+			DefaultOutbound: cfg.DefaultOutbound,
+			SSRF:            &cfg.SSRF,
+			Routes:          cfg.Routes,
+			Outbounds:       cfg.Outbounds,
+			DNS:             &cfg.DNS,
+			LatencyTest:     &cfg.LatencyTest,
+			Subscriptions:   cfg.Subscriptions,
+		}
+		if err := config.SaveRoutesOverride(resolved, ov); err != nil {
+			return err
+		}
+		fmt.Printf("Updated subscriptions (%d total nodes imported) -> %s\n", total, config.OverridePath(resolved))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown sub command %q (expected list|add|update|remove)", subCmd)
+	}
+}
+
+func runImport(args []string) error {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
+	envPath := fs.String("env", "", "path to .env file")
+	name := fs.String("name", "imported", "prefix/subscription name")
+	save := fs.Bool("save", false, "persist imported outbounds/routes to .routes.json")
+	insecure := fs.Bool("insecure", false, "skip TLS verification when fetching URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		return errors.New("usage: trecta import [--name imported] [--save] <url-or-TRECTA-uri>")
+	}
+	input := strings.TrimSpace(rest[0])
+	var raw []byte
+	var err error
+	if strings.HasPrefix(strings.ToLower(input), "http://") || strings.HasPrefix(strings.ToLower(input), "https://") {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		raw, err = sub.FetchURL(ctx, nil, input, *insecure)
+		if err != nil {
+			return err
+		}
+	} else {
+		raw = []byte(input)
+	}
+
+	parsed, err := sub.Parse(raw, "")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Parsed %d outbounds, %d routes\n", len(parsed.Outbounds), len(parsed.Routes))
+	for _, ob := range parsed.Outbounds {
+		fmt.Printf("  - %s (%s) %s%s\n", ob.Name, ob.Type, ob.Addr, ob.Endpoint)
+	}
+	if !*save {
+		return nil
+	}
+
+	resolved, cfg, err := loadCLIConfig(*cfgPath, *envPath)
+	if err != nil {
+		return err
+	}
+	sub.MergeOutboundsWithPrefix(cfg, *name, "", parsed.Outbounds)
+	if len(parsed.Routes) > 0 {
+		cfg.Routes = append(cfg.Routes, parsed.Routes...)
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	ov := config.RoutesOverride{
+		DefaultOutbound: cfg.DefaultOutbound,
+		SSRF:            &cfg.SSRF,
+		Routes:          cfg.Routes,
+		Outbounds:       cfg.Outbounds,
+		DNS:             &cfg.DNS,
+		LatencyTest:     &cfg.LatencyTest,
+		Subscriptions:   cfg.Subscriptions,
+	}
+	if err := config.SaveRoutesOverride(resolved, ov); err != nil {
+		return err
+	}
+	fmt.Printf("Saved imported config -> %s\n", config.OverridePath(resolved))
+	return nil
+}
+
+func runProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
+	envPath := fs.String("env", "", "path to .env file")
+	outbound := fs.String("outbound", "", "specific outbound to probe (default = DefaultOutbound)")
+	all := fs.Bool("all", false, "benchmark all configured outbounds")
+	testURL := fs.String("url", "", "override latency test URL")
+	geoURL := fs.String("geo-url", "", "override exit Geo/IP JSON URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	_, cfg, err := loadCLIConfig(*cfgPath, *envPath)
+	if err != nil {
+		return err
+	}
+	reg := trectacore.DefaultRegistry()
+	xtransports.RegisterAll(reg)
+	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
+	if err != nil {
+		return err
+	}
+	defer eng.Shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if *all {
+		results := eng.BenchmarkOutbounds(ctx, *testURL)
+		for _, r := range results {
+			if r.OK {
+				fmt.Printf("%-18s %-10s %5d ms  OK\n", r.Outbound, r.Type, r.LatencyMS)
+			} else {
+				fmt.Printf("%-18s %-10s   ERR     %s\n", r.Outbound, r.Type, r.Error)
+			}
+		}
+		return nil
+	}
+
+	gURL := *geoURL
+	if gURL == "" {
+		gURL = cfg.LatencyTest.GeoURL
+	}
+	r := eng.ProbeOutbound(ctx, *outbound, *testURL, gURL)
+	if !r.OK {
+		return fmt.Errorf("%s probe failed: %s", r.Outbound, r.Error)
+	}
+	fmt.Printf("Outbound: %s (%s)\n", r.Outbound, r.Type)
+	fmt.Printf("Ping:     %d ms (%s)\n", r.LatencyMS, r.TargetURL)
+	if r.ExitIP != "" {
+		fmt.Printf("Exit IP:  %s\n", r.ExitIP)
+	}
+	if r.Country != "" || r.CountryCode != "" {
+		fmt.Printf("Country:  %s (%s)\n", r.Country, r.CountryCode)
+	}
+	if r.ISP != "" {
+		fmt.Printf("ISP:      %s\n", r.ISP)
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Print(`trecta - modular proxy daemon, TUI & egress gateway
 
@@ -588,11 +892,14 @@ Commands:
   ca          Manage local MITM Root CA (init|install|path)
   tun         Inspect or install Windows Wintun DLL (check|install-wintun)
   exec        Run a command through trecta with VCR record/replay
-  share       Generate PAC script, outbound share URIs, and QR codes
+  share       Generate PAC script, outbound share URIs, full config QR, and table QR
+  sub         Manage proxy URL subscriptions (list|add|update|remove)
+  import      Import proxy config/URI/subscription from URL or TRECTA://C1 URI
+  probe       Measure proxy latency, exit IP, and country
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 
-Flags (start/serve/validate/exec/share):
+Flags (start/serve/validate/exec/share/sub/import/probe):
   --config path   Path to trecta YAML/JSON file (auto-discovers trecta.yaml)
   --env path      Path to .env file (auto-discovers .env in cwd or config dir)
 `)

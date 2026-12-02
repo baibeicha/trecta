@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/baibeicha/flecta"
 	"github.com/baibeicha/flecta/events"
 	"github.com/baibeicha/flecta/web"
+	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -418,5 +420,129 @@ func TestDaemonShareEndpointsAndTUNExcludeEndpoint(t *testing.T) {
 	shareBody, _ := io.ReadAll(shareResp.Body)
 	if !strings.Contains(string(shareBody), `"host":"192.168.1.50"`) || !strings.Contains(string(shareBody), `"pac_url":"`) {
 		t.Fatalf("unexpected /api/v1/share JSON:\n%s", string(shareBody))
+	}
+}
+
+func TestDaemonProbeBenchmarkAndSubscriptions(t *testing.T) {
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/generate_204":
+			w.WriteHeader(http.StatusNoContent)
+		case "/geo":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"success","country":"Germany","countryCode":"DE","query":"203.0.113.55","isp":"TestISP"}`)
+		case "/sub":
+			lines := "socks5://198.51.100.10:1080#de-socks\n" +
+				"http://198.51.100.11:8080#nl-http\n"
+			_, _ = io.WriteString(w, base64.StdEncoding.EncodeToString([]byte(lines)))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer probeSrv.Close()
+
+	cfg := trectacore.DefaultConfig()
+	cfg.Listeners = []trectacore.ListenerConfig{{Name: "proxy", Type: "mixed", Listen: "127.0.0.1:0"}}
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.LatencyTest = trectacore.LatencyConfig{
+		URL:      probeSrv.URL + "/generate_204",
+		GeoURL:   probeSrv.URL + "/geo",
+		Interval: 30 * time.Second,
+		Timeout:  3 * time.Second,
+	}
+
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() {
+		_ = app.Close(context.Background())
+	}()
+
+	srv, err := app.Container().Resolve[*web.Server]()
+	if err != nil {
+		t.Fatalf("Resolve web.Server: %v", err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	// 1. Trigger active probe (RTT + Geo/IP).
+	prResp, err := http.Post(baseURL+"/api/v1/probe", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/v1/probe: %v", err)
+	}
+	defer prResp.Body.Close()
+	if prResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(prResp.Body)
+		t.Fatalf("POST /api/v1/probe status=%d: %s", prResp.StatusCode, string(raw))
+	}
+	var ov ProbeOverview
+	if err := json.NewDecoder(prResp.Body).Decode(&ov); err != nil {
+		t.Fatalf("decode /api/v1/probe: %v", err)
+	}
+	if !ov.Current.OK || ov.Current.LatencyMS < 1 || ov.Current.ExitIP != "203.0.113.55" || ov.Current.CountryCode != "DE" {
+		t.Fatalf("unexpected probe result: %+v", ov.Current)
+	}
+
+	// 2. Benchmark all outbounds.
+	bmResp, err := http.Post(baseURL+"/api/v1/outbounds/test", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/v1/outbounds/test: %v", err)
+	}
+	defer bmResp.Body.Close()
+	var bm []trectacore.ProbeResult
+	if err := json.NewDecoder(bmResp.Body).Decode(&bm); err != nil {
+		t.Fatalf("decode benchmark: %v", err)
+	}
+	if len(bm) == 0 || !bm[0].OK {
+		t.Fatalf("expected OK benchmark results, got %+v", bm)
+	}
+
+	// 3. Configure and update subscription feed via /api/v1/subscriptions?update=1.
+	subs := []trectacore.SubscriptionConfig{{
+		Name:           "corp",
+		URL:            probeSrv.URL + "/sub",
+		Enabled:        true,
+		UpdateInterval: time.Hour,
+	}}
+	subBody, _ := json.Marshal(subs)
+	subResp, err := http.Post(baseURL+"/api/v1/subscriptions?update=1", "application/json", bytes.NewReader(subBody))
+	if err != nil {
+		t.Fatalf("POST /api/v1/subscriptions: %v", err)
+	}
+	defer subResp.Body.Close()
+	if subResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(subResp.Body)
+		t.Fatalf("POST /api/v1/subscriptions status=%d: %s", subResp.StatusCode, string(raw))
+	}
+	var statuses []sub.Status
+	if err := json.NewDecoder(subResp.Body).Decode(&statuses); err != nil {
+		t.Fatalf("decode subscriptions response: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].NodeCount != 2 || statuses[0].LastError != "" {
+		t.Fatalf("unexpected subscription status: %+v", statuses)
+	}
+
+	// Verify imported outbounds appear in GET /api/v1/routes.
+	rtResp, err := http.Get(baseURL + "/api/v1/routes")
+	if err != nil {
+		t.Fatalf("GET /api/v1/routes: %v", err)
+	}
+	defer rtResp.Body.Close()
+	var rSnap RoutesSnapshot
+	if err := json.NewDecoder(rtResp.Body).Decode(&rSnap); err != nil {
+		t.Fatalf("decode routes snapshot: %v", err)
+	}
+	if len(rSnap.Outbounds) < 3 {
+		t.Fatalf("expected merged subscription outbounds in routes snapshot, got %+v", rSnap.Outbounds)
 	}
 }

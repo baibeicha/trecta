@@ -27,7 +27,9 @@ type routesScreen struct {
 	onRefresh    func()
 	onUpdate     func(daemon.RoutesSnapshot) error
 	onSave       func() (string, error)
+	onBenchmark  func()
 	snapshot     daemon.RoutesSnapshot
+	latencies    map[string]trectacore.ProbeResult
 	loadErr      string
 	statusNote   string
 	outboundsTbl *resizableTable
@@ -65,8 +67,9 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 	obCols := []widgets.TableColumn{
 		{Title: "Outbound", Width: 16, Align: widgets.AlignLeft},
 		{Title: "Type", Width: 10, Align: widgets.AlignCenter},
-		{Title: "Target / Strategy", Flex: 1, MinWidth: 18, Align: widgets.AlignLeft},
-		{Title: "Pool / Members", Flex: 1, MinWidth: 20, Align: widgets.AlignLeft},
+		{Title: "Target / Strategy", Flex: 1, MinWidth: 16, Align: widgets.AlignLeft},
+		{Title: "Pool / Members", Flex: 1, MinWidth: 16, Align: widgets.AlignLeft},
+		{Title: "Ping", Width: 9, Align: widgets.AlignRight},
 	}
 	s.outboundsTbl = newResizableTable(obCols).
 		SetTotalRows(0).
@@ -79,7 +82,7 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		SetPadding(1)
 	s.outboundsTbl.SetRowProvider(func(row int) []string {
 		if row < 0 || row >= len(s.snapshot.Outbounds) {
-			return []string{"", "", "", ""}
+			return []string{"", "", "", "", ""}
 		}
 		ob := s.snapshot.Outbounds[row]
 		target := ob.Addr
@@ -118,7 +121,7 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		if name == s.snapshot.DefaultOutbound {
 			name += " *"
 		}
-		return []string{name, ob.Type, target, poolInfo}
+		return []string{name, ob.Type, target, poolInfo, s.formatPing(ob.Name)}
 	})
 	s.outboundsTbl.SetCellRenderer(func(buf *buffer.Buffer, col widgets.TableColumn, cellRect buffer.Rect, rowIndex int, colIndex int, selected bool) bool {
 		if rowIndex < 0 || rowIndex >= len(s.snapshot.Outbounds) {
@@ -155,6 +158,10 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		case 1:
 			fg := outboundTypeColor(ob.Type)
 			widgets.RenderCellText(buf, cellRect, ob.Type, col.Align, 1, fg, bg, mod)
+			return true
+		case 4:
+			pingText, fg := s.pingBadge(ob.Name)
+			widgets.RenderCellText(buf, cellRect, pingText, col.Align, 1, fg, bg, mod)
 			return true
 		default:
 			return false
@@ -243,6 +250,41 @@ func (s *routesScreen) lookupOutboundType(name string) string {
 
 func (s *routesScreen) SetSaveHandler(fn func() (string, error)) {
 	s.onSave = fn
+}
+
+func (s *routesScreen) SetBenchmarkHandler(fn func()) {
+	s.onBenchmark = fn
+}
+
+func (s *routesScreen) formatPing(name string) string {
+	txt, _ := s.pingBadge(name)
+	return txt
+}
+
+func (s *routesScreen) pingBadge(name string) (string, cell.Color) {
+	var pr trectacore.ProbeResult
+	var ok bool
+	if s.latencies != nil {
+		pr, ok = s.latencies[name]
+	}
+	if !ok && s.snapshot.Latencies != nil {
+		pr, ok = s.snapshot.Latencies[name]
+	}
+	if !ok || pr.CheckedAt.IsZero() {
+		return "-", cell.ColorHex("#8892B0")
+	}
+	if !pr.OK {
+		return "ERR", cell.ColorHex("#FF5555")
+	}
+	txt := fmt.Sprintf("%dms", pr.LatencyMS)
+	switch {
+	case pr.LatencyMS < 120:
+		return txt, cell.ColorHex("#00FF88")
+	case pr.LatencyMS < 350:
+		return txt, cell.ColorHex("#FFB86C")
+	default:
+		return txt, cell.ColorHex("#FF5555")
+	}
 }
 
 func (s *routesScreen) resetLayout() {
@@ -522,6 +564,12 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			case 't':
 				if s.focusedPanel == 0 {
 					s.toggleSSRFPrivate()
+				} else if s.onBenchmark != nil {
+					s.onBenchmark()
+				}
+			case 'T', 'b', 'B':
+				if s.onBenchmark != nil {
+					s.onBenchmark()
 				}
 			case 'o':
 				if s.focusedPanel == 1 {
@@ -643,8 +691,16 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		} else {
 			s.loadErr = ""
 			s.snapshot = msg.routes
+			if len(msg.routes.Latencies) > 0 {
+				s.latencies = msg.routes.Latencies
+			}
 			s.outboundsTbl.SetTotalRows(len(s.snapshot.Outbounds))
 			s.routesTbl.SetTotalRows(len(s.snapshot.Routes))
+		}
+
+	case probeMsg:
+		if msg.err == "" && len(msg.probe.Outbounds) > 0 {
+			s.latencies = msg.probe.Outbounds
 		}
 	}
 	return s, nil
@@ -747,7 +803,7 @@ func (s *routesScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, div2)
 	}
 
-	footerText := " Enter:Info | Space:Toggle/Def | E:Edit | A:Add | X:Del | W:Save | K/J:Move | P:Pane | </>:Col | {/}:H | /:Omni"
+	footerText := " Enter:Info | Space:Def | B/T:PingAll | E:Edit | A:Add | X:Del | W:Save | P:Pane | </>:Col | /:Omni"
 	drawFooterBar(f.Buffer, rows[3], footerText)
 }
 

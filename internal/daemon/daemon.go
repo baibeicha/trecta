@@ -26,6 +26,7 @@ import (
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/share"
+	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trecta/internal/sysproxy"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
@@ -60,12 +61,15 @@ type SettingsSnapshot struct {
 	Listeners       []trectacore.ListenerConfig `json:"listeners"`
 	DefaultOutbound string                      `json:"default_outbound"`
 	SSRF            trectacore.SSRFConfig       `json:"ssrf"`
-	DNS             trectacore.DNSConfig        `json:"dns"`
-	MITM            trectacore.MITMConfig       `json:"mitm"`
-	VCR             trectacore.VCRConfig        `json:"vcr"`
-	TUN             trectacore.TUNConfig        `json:"tun"`
-	SysProxy        trectacore.SysProxyConfig   `json:"sysproxy"`
-	ChaosDisabled   bool                        `json:"chaos_disabled"`
+	DNS             trectacore.DNSConfig          `json:"dns"`
+	MITM            trectacore.MITMConfig         `json:"mitm"`
+	VCR             trectacore.VCRConfig          `json:"vcr"`
+	TUN             trectacore.TUNConfig          `json:"tun"`
+	SysProxy        trectacore.SysProxyConfig     `json:"sysproxy"`
+	LatencyTest     trectacore.LatencyConfig      `json:"latency_test"`
+	Subscriptions   []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
+	SubStatuses     []sub.Status                  `json:"sub_statuses,omitempty"`
+	ChaosDisabled   bool                          `json:"chaos_disabled"`
 	ChaosRulesCount int                         `json:"chaos_rules_count"`
 	DialTimeout     time.Duration               `json:"dial_timeout"`
 	IdleTimeout     time.Duration               `json:"idle_timeout"`
@@ -85,9 +89,11 @@ type RoutesSnapshot struct {
 	Subjects        []trectacore.SubjectConfig  `json:"subjects,omitempty"`
 	SysProxy        bool                        `json:"sysproxy"`
 	TUN             bool                        `json:"tun"`
-	MITM            bool                        `json:"mitm"`
-	VCRMode         string                      `json:"vcr_mode,omitempty"`
-	Listeners       []string                    `json:"listeners,omitempty"`
+	MITM            bool                              `json:"mitm"`
+	VCRMode         string                            `json:"vcr_mode,omitempty"`
+	Listeners       []string                          `json:"listeners,omitempty"`
+	Latencies       map[string]trectacore.ProbeResult `json:"latencies,omitempty"`
+	ActiveProbe     *trectacore.ProbeResult           `json:"active_probe,omitempty"`
 }
 
 type connectionsQuery struct {
@@ -109,12 +115,21 @@ type Daemon struct {
 	mu            sync.Mutex
 	cfg           *trectacore.Config
 	configVer     atomic.Uint64
+	probeVer      atomic.Uint64
 	listeners     []net.Listener
 	tunRunner     *tun.Runner
 	sysProxyOwned bool
 	runCtx        context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
+
+	probeMu       sync.RWMutex
+	lastProbe     trectacore.ProbeResult
+	latencies     map[string]trectacore.ProbeResult
+	subMu         sync.Mutex
+	subStatuses   []sub.Status
+	subWakeCh     chan struct{}
+	subHTTPClient *http.Client
 }
 
 // New constructs a Daemon from cfg (or DefaultConfig if nil) and registers it
@@ -207,6 +222,9 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		vcrStore:    vcrStore,
 		sysMgr:      sysproxy.NewManager(""),
 		cfg:         cfg,
+		latencies:   make(map[string]trectacore.ProbeResult),
+		subStatuses: syncSubStatuses(nil, cfg.Subscriptions),
+		subWakeCh:   make(chan struct{}, 1),
 	}, nil
 }
 
@@ -249,8 +267,36 @@ func (d *Daemon) RoutesInfo() RoutesSnapshot {
 		if ob.Bearer != "" {
 			ob.Bearer = "***"
 		}
+		if ob.PrivateKey != "" {
+			ob.PrivateKey = "***"
+		}
+		if ob.Passphrase != "" {
+			ob.Passphrase = "***"
+		}
+		if ob.PreSharedKey != "" {
+			ob.PreSharedKey = "***"
+		}
+		if ob.UUID != "" {
+			ob.UUID = "***"
+		}
 		obs[i] = ob
 	}
+
+	d.probeMu.RLock()
+	var lats map[string]trectacore.ProbeResult
+	if len(d.latencies) > 0 {
+		lats = make(map[string]trectacore.ProbeResult, len(d.latencies))
+		for k, v := range d.latencies {
+			lats[k] = v
+		}
+	}
+	var activeProbe *trectacore.ProbeResult
+	if d.lastProbe.Outbound != "" {
+		cp := d.lastProbe
+		activeProbe = &cp
+	}
+	d.probeMu.RUnlock()
+
 	return RoutesSnapshot{
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF:            cfg.SSRF,
@@ -262,6 +308,8 @@ func (d *Daemon) RoutesInfo() RoutesSnapshot {
 		MITM:            cfg.MITM.Enabled,
 		VCRMode:         cfg.VCR.Mode,
 		Listeners:       d.Addrs(),
+		Latencies:       lats,
+		ActiveProbe:     activeProbe,
 	}
 }
 
@@ -344,6 +392,8 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 		Enabled: cfg.SysProxy.Enabled,
 		Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
 	}
+	latencyCopy := cfg.LatencyTest
+	subsCopy := append([]trectacore.SubscriptionConfig(nil), cfg.Subscriptions...)
 	chaosDisabled := cfg.Chaos.Disabled
 	dialTimeout := cfg.DialTimeout
 	idleTimeout := cfg.IdleTimeout
@@ -359,6 +409,8 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 		VCR:             &vcrCopy,
 		TUN:             &tunCopy,
 		SysProxy:        &sysCopy,
+		LatencyTest:     &latencyCopy,
+		Subscriptions:   subsCopy,
 		ChaosDisabled:   &chaosDisabled,
 		DialTimeout:     &dialTimeout,
 		IdleTimeout:     &idleTimeout,
@@ -451,6 +503,9 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 			Enabled: sysCopy.Enabled,
 			Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
 		},
+		LatencyTest:     cfg.LatencyTest,
+		Subscriptions:   append([]trectacore.SubscriptionConfig(nil), cfg.Subscriptions...),
+		SubStatuses:     d.SubStatuses(),
 		ChaosDisabled:   cfg.Chaos.Disabled,
 		ChaosRulesCount: len(cfg.Chaos.Rules),
 		DialTimeout:     cfg.DialTimeout,
@@ -544,6 +599,13 @@ func (d *Daemon) ApplySettingsUpdate(patch SettingsSnapshot) error {
 	next.SysProxy = trectacore.SysProxyConfig{
 		Enabled: patch.SysProxy.Enabled,
 		Bypass:  append([]string(nil), patch.SysProxy.Bypass...),
+	}
+	if patch.LatencyTest.URL != "" || patch.LatencyTest.GeoURL != "" ||
+		patch.LatencyTest.Interval != 0 || patch.LatencyTest.Timeout != 0 {
+		next.LatencyTest = patch.LatencyTest
+	}
+	if patch.Subscriptions != nil {
+		next.Subscriptions = append([]trectacore.SubscriptionConfig(nil), patch.Subscriptions...)
 	}
 	next.Chaos = base.Chaos
 	next.Chaos.Disabled = patch.ChaosDisabled
@@ -711,6 +773,18 @@ func (d *Daemon) ApplyRoutesUpdate(patch RoutesSnapshot) error {
 				if ob.Bearer == "" || ob.Bearer == "***" {
 					ob.Bearer = prev.Bearer
 				}
+				if ob.PrivateKey == "" || ob.PrivateKey == "***" {
+					ob.PrivateKey = prev.PrivateKey
+				}
+				if ob.Passphrase == "" || ob.Passphrase == "***" {
+					ob.Passphrase = prev.Passphrase
+				}
+				if ob.PreSharedKey == "" || ob.PreSharedKey == "***" {
+					ob.PreSharedKey = prev.PreSharedKey
+				}
+				if ob.UUID == "" || ob.UUID == "***" {
+					ob.UUID = prev.UUID
+				}
 			}
 			merged[i] = ob
 		}
@@ -734,7 +808,12 @@ func (d *Daemon) ReloadConfig(cfg *trectacore.Config) error {
 	d.mu.Lock()
 	d.cfg = cfg
 	d.mu.Unlock()
+	d.subMu.Lock()
+	d.subStatuses = syncSubStatuses(d.subStatuses, cfg.Subscriptions)
+	d.subMu.Unlock()
 	d.configVer.Add(1)
+	d.probeVer.Add(1)
+	d.wakeBackgroundLoop()
 	d.log.Info("trecta config reloaded", "routes", len(cfg.Routes), "outbounds", len(cfg.Outbounds))
 	return nil
 }
@@ -813,6 +892,12 @@ func (d *Daemon) Init(ctx context.Context) error {
 	go func() {
 		defer d.wg.Done()
 		d.bridgeEvents(runCtx)
+	}()
+
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.backgroundLoop(runCtx)
 	}()
 
 	if cfg != nil && cfg.SysProxy.Enabled && len(listeners) > 0 {
@@ -1258,6 +1343,58 @@ func (d *Daemon) Routes(r *web.Router) {
 		return share.BuildBundle(d.Config(), adminHost, host), nil
 	})
 
+	r.GET("/api/v1/probe", func(context.Context) (ProbeOverview, error) {
+		return d.ProbeInfo(), nil
+	})
+
+	r.POST("/api/v1/probe", func(ctx context.Context) (ProbeOverview, error) {
+		req := web.Request(ctx)
+		outbound := ""
+		if req != nil {
+			outbound = strings.TrimSpace(req.URL.Query().Get("outbound"))
+		}
+		d.ProbeNow(ctx, outbound)
+		return d.ProbeInfo(), nil
+	})
+
+	r.POST("/api/v1/outbounds/test", func(ctx context.Context) ([]trectacore.ProbeResult, error) {
+		return d.BenchmarkAll(ctx), nil
+	})
+
+	r.GET("/api/v1/subscriptions", func(context.Context) ([]sub.Status, error) {
+		return d.SubStatuses(), nil
+	})
+
+	r.POST("/api/v1/subscriptions", func(ctx context.Context) ([]sub.Status, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return nil, web.BadRequest("empty body")
+		}
+		var subs []trectacore.SubscriptionConfig
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&subs); err != nil {
+			return nil, web.BadRequest("invalid subscriptions json: " + err.Error())
+		}
+		updateNow := req.URL.Query().Get("update") == "1" || req.URL.Query().Get("update") == "true"
+		statuses, err := d.SetSubscriptions(ctx, subs, updateNow)
+		if err != nil {
+			return statuses, web.BadRequest(err.Error())
+		}
+		return statuses, nil
+	})
+
+	r.POST("/api/v1/subscriptions/update", func(ctx context.Context) ([]sub.Status, error) {
+		req := web.Request(ctx)
+		name := ""
+		if req != nil {
+			name = strings.TrimSpace(req.URL.Query().Get("name"))
+		}
+		statuses, err := d.UpdateSubscriptions(ctx, name)
+		if err != nil {
+			return statuses, web.BadRequest(err.Error())
+		}
+		return statuses, nil
+	})
+
 	info := openapi.Info{
 		Title:       "trecta Control API",
 		Version:     "0.1.0",
@@ -1360,6 +1497,11 @@ func collectTUNExcludeCIDRs(ctx context.Context, cfg *trectacore.Config) []strin
 	for _, rule := range cfg.DNS.Rules {
 		for _, u := range rule.Upstreams {
 			addHostOrIP(u)
+		}
+	}
+	for _, sc := range cfg.Subscriptions {
+		if sc.Enabled && sc.URL != "" {
+			addHostOrIP(sc.URL)
 		}
 	}
 	return out

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/baibeicha/goatui/pkg/window"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trecta/internal/share"
+	"github.com/baibeicha/trectacore"
 )
 
 const (
@@ -141,6 +143,9 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 			return err
 		},
 	)
+	d.traffic.SetProbeHandler(d.triggerProbeAsync)
+	d.routes.SetBenchmarkHandler(d.triggerBenchmarkAsync)
+	d.settings.SetProbeSubHandlers(d.triggerProbeAsync, d.updateSubscriptionsSync, d.saveSubscriptionsSync)
 	d.share = newShareScreen(func(host string) (share.Bundle, error) {
 		if d.source == nil {
 			return share.Bundle{}, nil
@@ -150,6 +155,88 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 		return d.source.Share(ctx, host)
 	})
 	return d
+}
+
+func (d *Dashboard) triggerProbeAsync() {
+	if d.source == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ov, err := d.source.ProbeNow(ctx, "")
+		if err != nil {
+			d.toastResult(err, "Probe failed", "", "", "")
+			return
+		}
+		if d.sender != nil {
+			d.sender.Send(probeMsg{probe: ov})
+		}
+		if ov.Current.OK {
+			desc := fmt.Sprintf("%s  |  %d ms", emptyDash(ov.Current.ExitIP), ov.Current.LatencyMS)
+			if ov.Current.CountryCode != "" {
+				desc = ov.Current.CountryCode + "  |  " + desc
+			}
+			d.toastResult(nil, "", "Probe OK ("+ov.Current.Outbound+")", desc, "Connection verified")
+		} else {
+			d.toastResult(fmt.Errorf("%s", ov.Current.Error), "Probe failed ("+ov.Current.Outbound+")", "", "", "")
+		}
+	}()
+}
+
+func (d *Dashboard) triggerBenchmarkAsync() {
+	if d.source == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		results, err := d.source.BenchmarkOutbounds(ctx)
+		if err != nil {
+			d.toastResult(err, "Benchmark failed", "", "", "")
+			return
+		}
+		ov, _ := d.source.ProbeNow(ctx, "")
+		if d.sender != nil {
+			d.sender.Send(probeMsg{probe: ov})
+			d.source.Refresh(ctx, d.sender)
+		}
+		okCount := 0
+		for _, r := range results {
+			if r.OK {
+				okCount++
+			}
+		}
+		d.toastResult(nil, "", "Latency Benchmark", fmt.Sprintf("%d/%d outbounds reachable", okCount, len(results)), "Latency updated")
+	}()
+}
+
+func (d *Dashboard) updateSubscriptionsSync() error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	statuses, err := d.source.UpdateSubscriptions(ctx, "")
+	d.toastResult(err, "Subscription update failed", "Subscriptions updated", fmt.Sprintf("%d feeds synced", len(statuses)), "Subscriptions synced")
+	if d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
+}
+
+func (d *Dashboard) saveSubscriptionsSync(subs []trectacore.SubscriptionConfig) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := d.source.SetSubscriptions(ctx, subs, false)
+	d.toastResult(err, "Subscriptions failed", "Subscriptions saved", fmt.Sprintf("%d feeds configured", len(subs)), "Saved")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
 }
 
 func (d *Dashboard) applySettingsSync(patch daemon.SettingsSnapshot) error {
@@ -212,7 +299,7 @@ func (d *Dashboard) RegisterTabs(app *goatui.App) {
 
 func (d *Dashboard) dispatchDataMsg(msg tea.Msg) bool {
 	switch msg.(type) {
-	case trafficEventMsg, trafficSnapshotMsg, clearTrafficMsg, routesMsg, settingsMsg, statusMsg:
+	case trafficEventMsg, trafficSnapshotMsg, clearTrafficMsg, routesMsg, settingsMsg, statusMsg, probeMsg:
 		if d.traffic != nil {
 			updated, _ := d.traffic.Update(msg)
 			if ts, ok := updated.(*trafficScreen); ok {
@@ -499,6 +586,56 @@ func (d *Dashboard) OpenOmnibar() {
 				if d.traffic != nil {
 					_, _ = d.traffic.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '0'}})
 				}
+				if d.share != nil {
+					d.share.resetLayout()
+				}
+				return nil
+			},
+		},
+		{
+			Title:       "Probe Exit IP, Country & Ping",
+			Description: "Test active proxy latency, exit IP, and country right now",
+			Action: func() tea.Cmd {
+				d.triggerProbeAsync()
+				return nil
+			},
+		},
+		{
+			Title:       "Benchmark All Outbounds Latency",
+			Description: "Ping all configured outbounds concurrently and update Ping column",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				d.triggerBenchmarkAsync()
+				return nil
+			},
+		},
+		{
+			Title:       "Configure Latency Test URL",
+			Description: "Change latency test URL, Geo/IP URL, and auto-probe interval",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabSettings)
+				if d.settings == nil {
+					return nil
+				}
+				return window.ShowModal(d.settings.openLatencyTestModal())
+			},
+		},
+		{
+			Title:       "Manage Subscription URL Feeds",
+			Description: "Add, edit, remove, or auto-update proxy subscription URLs",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabSettings)
+				if d.settings == nil {
+					return nil
+				}
+				return window.ShowModal(d.settings.openSubscriptionModal())
+			},
+		},
+		{
+			Title:       "Update Subscriptions Now",
+			Description: "Download enabled subscription URLs and hot-reload outbounds",
+			Action: func() tea.Cmd {
+				go func() { _ = d.updateSubscriptionsSync() }()
 				return nil
 			},
 		},

@@ -40,6 +40,9 @@ type settingsScreen struct {
 	onSave      func() (string, error)
 	onInstallCA func() (string, error)
 	onReload    func() error
+	onSubUpdate func() error
+	onSaveSubs  func([]trectacore.SubscriptionConfig) error
+	onProbe     func()
 
 	snapshot   daemon.SettingsSnapshot
 	hasSnap    bool
@@ -389,6 +392,86 @@ func buildSettingRows() []settingRow {
 			description: "Configure VCR mode (off|record|replay|auto), SQLite db_path, and JSON cassette path.",
 			onActivate: func(s *settingsScreen) tea.Cmd {
 				return window.ShowModal(s.openVCRModal())
+			},
+		},
+		{
+			id:       "probe_cfg",
+			category: "PROBE",
+			name:     "Latency Test URL & Exit Geo/IP",
+			value: func(s daemon.SettingsSnapshot) string {
+				u := emptyFallback(s.LatencyTest.URL, "https://www.gstatic.com/generate_204")
+				if s.LatencyTest.Interval > 0 {
+					return fmt.Sprintf("%s (%s)", u, s.LatencyTest.Interval)
+				}
+				return u
+			},
+			description: "Configure HTTP URL for latency/ping checks, Geo/IP JSON endpoint for exit IP & country, auto-probe interval, and timeout.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openLatencyTestModal())
+			},
+		},
+		{
+			id:       "subs_cfg",
+			category: "SUBS",
+			name:     "Proxy Subscriptions (URL Auto-Update)",
+			value: func(s daemon.SettingsSnapshot) string {
+				if len(s.Subscriptions) == 0 {
+					return "none configured (Enter to add)"
+				}
+				totalNodes := 0
+				for _, st := range s.SubStatuses {
+					totalNodes += st.NodeCount
+				}
+				if totalNodes > 0 {
+					return fmt.Sprintf("%d feeds (%d nodes)", len(s.Subscriptions), totalNodes)
+				}
+				return fmt.Sprintf("%d feeds", len(s.Subscriptions))
+			},
+			badgeColor: func(s daemon.SettingsSnapshot) (cell.Color, bool) {
+				if len(s.Subscriptions) > 0 {
+					return cell.ColorHex("#00FFAA"), true
+				}
+				return cell.ColorHex("#7A7A9A"), true
+			},
+			description: "Add, edit, or remove URL subscriptions (TRECTA://C1, YAML/JSON, or Base64/plain VLESS/Trojan/SS/WG/SOCKS5 lists) with auto-update.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openSubscriptionModal())
+			},
+		},
+		{
+			id:       "act_sub_update",
+			category: "ACTION",
+			name:     "Update All Subscriptions Now",
+			value: func(daemon.SettingsSnapshot) string {
+				return "[Enter / U]"
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#00D2FF"), true
+			},
+			description: "Downloads enabled subscription feeds immediately, merges nodes, and hot-reloads active outbounds.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.triggerSubUpdate()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.triggerSubUpdate()
+			},
+		},
+		{
+			id:       "act_probe_now",
+			category: "ACTION",
+			name:     "Probe Active Latency & Exit IP",
+			value: func(daemon.SettingsSnapshot) string {
+				return "[Enter / T]"
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#00FF88"), true
+			},
+			description: "Tests active DefaultOutbound latency against Latency Test URL and updates Exit IP / Country on Traffic tab.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.triggerProbe()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.triggerProbe()
 			},
 		},
 		{
@@ -788,6 +871,163 @@ func (s *settingsScreen) openVCRModal() window.Modal {
 	})
 }
 
+func (s *settingsScreen) SetProbeSubHandlers(
+	onProbe func(),
+	onSubUpdate func() error,
+	onSaveSubs func([]trectacore.SubscriptionConfig) error,
+) {
+	s.onProbe = onProbe
+	s.onSubUpdate = onSubUpdate
+	s.onSaveSubs = onSaveSubs
+}
+
+func (s *settingsScreen) triggerProbe() tea.Cmd {
+	if s.onProbe != nil {
+		s.onProbe()
+		s.errText = ""
+		s.statusNote = "Latency & Geo probe started"
+	}
+	return nil
+}
+
+func (s *settingsScreen) triggerSubUpdate() tea.Cmd {
+	if s.onSubUpdate == nil {
+		return nil
+	}
+	if err := s.onSubUpdate(); err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+		return nil
+	}
+	s.errText = ""
+	s.statusNote = "Subscriptions updated"
+	return nil
+}
+
+func (s *settingsScreen) openLatencyTestModal() window.Modal {
+	urlVal := emptyFallback(s.snapshot.LatencyTest.URL, "https://www.gstatic.com/generate_204")
+	geoVal := s.snapshot.LatencyTest.GeoURL
+	if geoVal == "" && s.snapshot.LatencyTest.URL == "" {
+		geoVal = "http://ip-api.com/json/?fields=status,country,countryCode,query,isp"
+	}
+	intVal := "30s"
+	if s.snapshot.LatencyTest.Interval > 0 {
+		intVal = s.snapshot.LatencyTest.Interval.String()
+	}
+	toVal := "5s"
+	if s.snapshot.LatencyTest.Timeout > 0 {
+		toVal = s.snapshot.LatencyTest.Timeout.String()
+	}
+	fields := []formField{
+		{key: "url", label: "Latency URL", kind: fieldText, value: urlVal, hint: "e.g. https://www.gstatic.com/generate_204"},
+		{key: "geo", label: "Geo/IP URL", kind: fieldText, value: geoVal, hint: "optional JSON Geo/IP probe URL"},
+		{key: "interval", label: "Auto Interval", kind: fieldText, value: intVal, hint: "e.g. 30s (0 = manual)"},
+		{key: "timeout", label: "Timeout", kind: fieldText, value: toVal, hint: "e.g. 5s"},
+	}
+	return newFormModal(" Latency & Exit Probe Settings ", fields, func(vals map[string]formField) error {
+		interval, err := parseOptionalDuration(vals["interval"].value)
+		if err != nil {
+			return err
+		}
+		timeout, err := parseOptionalDuration(vals["timeout"].value)
+		if err != nil {
+			return err
+		}
+		next := s.cloneSnap()
+		next.LatencyTest = trectacore.LatencyConfig{
+			URL:      strings.TrimSpace(vals["url"].value),
+			GeoURL:   strings.TrimSpace(vals["geo"].value),
+			Interval: interval,
+			Timeout:  timeout,
+		}
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openSubscriptionModal() window.Modal {
+	var first trectacore.SubscriptionConfig
+	first = trectacore.SubscriptionConfig{
+		Name:           "sub-1",
+		Enabled:        true,
+		UpdateInterval: time.Hour,
+	}
+	if len(s.snapshot.Subscriptions) > 0 {
+		first = s.snapshot.Subscriptions[0]
+	}
+	intVal := "1h0m0s"
+	if first.UpdateInterval > 0 {
+		intVal = first.UpdateInterval.String()
+	}
+	actions := []string{"save & update", "save only", "remove"}
+	fields := []formField{
+		{key: "action", label: "Action", kind: fieldSelect, value: actions[0], options: actions},
+		{key: "name", label: "Name", kind: fieldText, value: first.Name, hint: "subscription identifier e.g. sub-1"},
+		{key: "url", label: "URL", kind: fieldText, value: first.URL, hint: "https://... subscription URL"},
+		{key: "enabled", label: "Enabled", kind: fieldBool, boolVal: first.Enabled, hint: "auto-update enabled"},
+		{key: "interval", label: "Update Every", kind: fieldText, value: intVal, hint: "e.g. 30m, 1h (0 = manual)"},
+		{key: "prefix", label: "Tag Prefix", kind: fieldText, value: first.TagPrefix, hint: "optional outbound name prefix"},
+		{key: "insecure", label: "Skip TLS Verify", kind: fieldBool, boolVal: first.InsecureSkipVerify, hint: "for self-signed feed HTTPS"},
+	}
+	return newFormModal(" Subscription Feed (Add / Edit / Remove) ", fields, func(vals map[string]formField) error {
+		name := strings.TrimSpace(vals["name"].value)
+		if name == "" {
+			return fmt.Errorf("subscription name is required")
+		}
+		subs := append([]trectacore.SubscriptionConfig(nil), s.snapshot.Subscriptions...)
+		action := vals["action"].value
+		if action == "remove" {
+			filtered := make([]trectacore.SubscriptionConfig, 0, len(subs))
+			for _, sc := range subs {
+				if sc.Name != name {
+					filtered = append(filtered, sc)
+				}
+			}
+			if s.onSaveSubs != nil {
+				return s.onSaveSubs(filtered)
+			}
+			next := s.cloneSnap()
+			next.Subscriptions = filtered
+			return s.applySnapshot(next)
+		}
+
+		interval, err := parseOptionalDuration(vals["interval"].value)
+		if err != nil {
+			return err
+		}
+		item := trectacore.SubscriptionConfig{
+			Name:               name,
+			URL:                strings.TrimSpace(vals["url"].value),
+			Enabled:            vals["enabled"].boolVal,
+			UpdateInterval:     interval,
+			TagPrefix:          strings.TrimSpace(vals["prefix"].value),
+			InsecureSkipVerify: vals["insecure"].boolVal,
+		}
+		replaced := false
+		for i := range subs {
+			if subs[i].Name == name {
+				subs[i] = item
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			subs = append(subs, item)
+		}
+		if s.onSaveSubs != nil {
+			if err := s.onSaveSubs(subs); err != nil {
+				return err
+			}
+			if action == "save & update" && s.onSubUpdate != nil {
+				return s.onSubUpdate()
+			}
+			return nil
+		}
+		next := s.cloneSnap()
+		next.Subscriptions = subs
+		return s.applySnapshot(next)
+	})
+}
+
 func (s *settingsScreen) Init() tea.Cmd { return nil }
 
 func (s *settingsScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
@@ -835,6 +1075,10 @@ func (s *settingsScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				return s, s.triggerInstallCA()
 			case 'r':
 				return s, s.triggerReload()
+			case 'u', 'U':
+				return s, s.triggerSubUpdate()
+			case 't', 'T':
+				return s, s.triggerProbe()
 			case '[':
 				s.leftPct = clampInt(s.leftPct-3, 35, 80)
 			case ']':
@@ -939,7 +1183,7 @@ func (s *settingsScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, div)
 	}
 
-	footerText := " Space:Toggle | Enter:Edit | W:Save | I:InstallCA | R:Reload | [/]:Split | ,/.:Col | </>:ColW | 0:Reset | /:Omni"
+	footerText := " Space:Toggle | Enter:Edit | U:UpdSubs | T:Probe | W:Save | R:Reload | [/]:Split | 0:Reset | /:Omni"
 	drawFooterBar(f.Buffer, rows[1], footerText)
 }
 
@@ -962,6 +1206,25 @@ func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
 		add("  Override: "+emptyDash(s.snapshot.OverridePath), cell.ColorHex("#D0D0E0"), false)
 		add("  Env File: "+emptyDash(s.snapshot.EnvPath), cell.ColorHex("#D0D0E0"), false)
 		add("  Listen:   "+formatListenerSummary(s.snapshot.Listeners), cell.ColorHex("#D0D0E0"), false)
+		if s.snapshot.LatencyTest.URL != "" {
+			add("  ProbeURL: "+s.snapshot.LatencyTest.URL, cell.ColorHex("#D0D0E0"), false)
+		}
+		if len(s.snapshot.SubStatuses) > 0 {
+			add("", cell.DefaultColor(), false)
+			add("SUBSCRIPTIONS", cell.ColorHex("#00D2FF"), true)
+			for _, st := range s.snapshot.SubStatuses {
+				lbl := fmt.Sprintf("  %s (%d nodes)", st.Name, st.NodeCount)
+				clr := cell.ColorHex("#00FF88")
+				if st.LastError != "" {
+					lbl = fmt.Sprintf("  %s: ERR %s", st.Name, st.LastError)
+					clr = cell.ColorHex("#FF5555")
+				} else if !st.Enabled {
+					lbl = fmt.Sprintf("  %s (disabled)", st.Name)
+					clr = cell.Color256(245)
+				}
+				add(lbl, clr, false)
+			}
+		}
 	} else {
 		add("Loading settings...", cell.Color256(245), false)
 	}

@@ -29,6 +29,11 @@ type settingsMsg struct {
 	err      string
 }
 
+type probeMsg struct {
+	probe daemon.ProbeOverview
+	err   string
+}
+
 type clearTrafficMsg struct{}
 
 type refreshRequestMsg struct{}

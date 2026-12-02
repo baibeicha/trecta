@@ -20,20 +20,22 @@ import (
 // RoutesOverride persists non-secret runtime route, SSRF, and custom outbound
 // edits made in the TUI or Control API without modifying user YAML comments or .env placeholders.
 type RoutesOverride struct {
-	DefaultOutbound string                      `json:"default_outbound,omitempty"`
-	SSRF            *trectacore.SSRFConfig      `json:"ssrf,omitempty"`
-	Routes          []trectacore.RouteConfig    `json:"routes,omitempty"`
-	Outbounds       []trectacore.OutboundConfig `json:"outbounds,omitempty"`
-	DNS             *trectacore.DNSConfig       `json:"dns,omitempty"`
-	MITM            *trectacore.MITMConfig      `json:"mitm,omitempty"`
-	VCR             *trectacore.VCRConfig       `json:"vcr,omitempty"`
-	TUN             *trectacore.TUNConfig       `json:"tun,omitempty"`
-	SysProxy        *trectacore.SysProxyConfig  `json:"sysproxy,omitempty"`
-	ChaosDisabled   *bool                       `json:"chaos_disabled,omitempty"`
-	DialTimeout     *time.Duration              `json:"dial_timeout,omitempty"`
-	IdleTimeout     *time.Duration              `json:"idle_timeout,omitempty"`
-	RingBufferSize  *int                        `json:"ring_buffer_size,omitempty"`
-	Listeners       []trectacore.ListenerConfig `json:"listeners,omitempty"`
+	DefaultOutbound string                          `json:"default_outbound,omitempty"`
+	SSRF            *trectacore.SSRFConfig          `json:"ssrf,omitempty"`
+	Routes          []trectacore.RouteConfig        `json:"routes,omitempty"`
+	Outbounds       []trectacore.OutboundConfig     `json:"outbounds,omitempty"`
+	DNS             *trectacore.DNSConfig           `json:"dns,omitempty"`
+	MITM            *trectacore.MITMConfig          `json:"mitm,omitempty"`
+	VCR             *trectacore.VCRConfig           `json:"vcr,omitempty"`
+	TUN             *trectacore.TUNConfig           `json:"tun,omitempty"`
+	SysProxy        *trectacore.SysProxyConfig      `json:"sysproxy,omitempty"`
+	ChaosDisabled   *bool                           `json:"chaos_disabled,omitempty"`
+	DialTimeout     *time.Duration                  `json:"dial_timeout,omitempty"`
+	IdleTimeout     *time.Duration                  `json:"idle_timeout,omitempty"`
+	RingBufferSize  *int                            `json:"ring_buffer_size,omitempty"`
+	Listeners       []trectacore.ListenerConfig     `json:"listeners,omitempty"`
+	LatencyTest     *trectacore.LatencyConfig       `json:"latency_test,omitempty"`
+	Subscriptions   []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
 }
 
 // OverridePath returns the sidecar routes override path for configPath.
@@ -218,6 +220,12 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 	}
 	if len(ov.Listeners) > 0 {
 		cfg.Listeners = ov.Listeners
+	}
+	if ov.LatencyTest != nil {
+		cfg.LatencyTest = *ov.LatencyTest
+	}
+	if ov.Subscriptions != nil {
+		cfg.Subscriptions = ov.Subscriptions
 	}
 	return nil
 }

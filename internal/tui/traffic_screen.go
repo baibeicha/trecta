@@ -30,11 +30,13 @@ type trafficScreen struct {
 
 	label     string
 	onRefresh func()
+	onProbe   func()
 	table     *resizableTable
 	events    []pipeline.TrafficEvent
 	filtered  []pipeline.TrafficEvent
 	snap      trectacore.StatsSnapshot
 	modes     daemon.RoutesSnapshot
+	probe     daemon.ProbeOverview
 	connErr   string
 	maxEvents int
 
@@ -228,6 +230,10 @@ func formatEventStatus(ev pipeline.TrafficEvent) string {
 	return "-"
 }
 
+func (s *trafficScreen) SetProbeHandler(fn func()) {
+	s.onProbe = fn
+}
+
 func (s *trafficScreen) Init() tea.Cmd {
 	return nil
 }
@@ -298,6 +304,10 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			case 'r':
 				if s.onRefresh != nil {
 					s.onRefresh()
+				}
+			case 't', 'T':
+				if s.onProbe != nil {
+					s.onProbe()
 				}
 			case 'p':
 				s.focusedPanel = (s.focusedPanel + 1) % 3
@@ -397,6 +407,11 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 	case routesMsg:
 		if msg.err == "" {
 			s.modes = msg.routes
+		}
+
+	case probeMsg:
+		if msg.err == "" {
+			s.probe = msg.probe
 		}
 
 	case statusMsg:
@@ -529,15 +544,91 @@ func (s *trafficScreen) View(f *tea.Frame) {
 			mod   cell.Modifier
 		}{
 			{stateLine, stateColor, cell.AttrBold},
-			{fmt.Sprintf("Source:       %s", s.label), cell.Color256(245), 0},
-			{fmt.Sprintf("Active Conns: %d", s.snap.ActiveConns), cell.ColorHex("#D0D0E0"), 0},
-			{fmt.Sprintf("Total Req:    %d", s.snap.TotalRequests), cell.ColorHex("#D0D0E0"), 0},
-			{fmt.Sprintf("Blocked:      %d", s.snap.BlockedRequests), cell.ColorHex("#FFB86C"), 0},
-			{fmt.Sprintf("Reloads:      %d", s.snap.ReloadCount), cell.ColorHex("#D0D0E0"), 0},
-			{fmt.Sprintf("Buffer Rows:  %d", len(s.events)), cell.ColorHex("#D0D0E0"), 0},
-			{fmt.Sprintf("SysProxy:%-3s  TUN:%-3s", onOff(s.modes.SysProxy), onOff(s.modes.TUN)), cell.ColorHex("#00D2FF"), 0},
-			{fmt.Sprintf("MITM:%-3s      VCR:%s", onOff(s.modes.MITM), emptyOrOff(s.modes.VCRMode)), cell.ColorHex("#00D2FF"), 0},
 		}
+
+		activeProxy := s.modes.DefaultOutbound
+		if activeProxy == "" {
+			activeProxy = s.probe.Current.Outbound
+		}
+		if activeProxy == "" {
+			activeProxy = "-"
+		}
+		lines = append(lines, struct {
+			text  string
+			color cell.Color
+			mod   cell.Modifier
+		}{"Proxy:        " + activeProxy, cell.ColorHex("#00FFAA"), cell.AttrBold})
+
+		exitIP := s.probe.Current.ExitIP
+		if exitIP == "" {
+			if s.probe.Current.Error != "" {
+				exitIP = "probe err"
+			} else {
+				exitIP = "..."
+			}
+		}
+		country := s.probe.Current.Country
+		if cc := s.probe.Current.CountryCode; cc != "" {
+			if country != "" {
+				country = fmt.Sprintf("%s (%s)", country, cc)
+			} else {
+				country = cc
+			}
+		}
+		if country == "" {
+			country = "-"
+		}
+		pingStr := "-"
+		pingColor := cell.ColorHex("#8892B0")
+		if s.probe.Current.CheckedAt != (time.Time{}) {
+			if s.probe.Current.OK {
+				pingStr = fmt.Sprintf("%d ms", s.probe.Current.LatencyMS)
+				switch {
+				case s.probe.Current.LatencyMS < 120:
+					pingColor = cell.ColorHex("#00FF88")
+				case s.probe.Current.LatencyMS < 350:
+					pingColor = cell.ColorHex("#FFB86C")
+				default:
+					pingColor = cell.ColorHex("#FF5555")
+				}
+			} else {
+				pingStr = "ERR"
+				pingColor = cell.ColorHex("#FF5555")
+			}
+		}
+
+		lines = append(lines,
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{"Exit IP:      " + exitIP, cell.ColorHex("#00D2FF"), 0},
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{"Country:      " + country, cell.ColorHex("#D0D0E0"), 0},
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{"Ping:         " + pingStr, pingColor, cell.AttrBold},
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{fmt.Sprintf("Conns:%d  Req:%d  Blk:%d", s.snap.ActiveConns, s.snap.TotalRequests, s.snap.BlockedRequests), cell.ColorHex("#D0D0E0"), 0},
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{fmt.Sprintf("SysProxy:%-3s  TUN:%-3s", onOff(s.modes.SysProxy), onOff(s.modes.TUN)), cell.ColorHex("#00D2FF"), 0},
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{fmt.Sprintf("MITM:%-3s      VCR:%s", onOff(s.modes.MITM), emptyOrOff(s.modes.VCRMode)), cell.ColorHex("#00D2FF"), 0},
+		)
 		if len(s.modes.Listeners) > 0 {
 			lines = append(lines, struct {
 				text  string
@@ -664,7 +755,7 @@ func (s *trafficScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, tbDiv)
 	}
 
-	footerText := " Enter:Details | F:Filter | Space:Pause | C:Clear | ,/.:Col | </>:ColW | P:Pane | [/]/ {/}:Resize | 0:Reset | /:Omni"
+	footerText := " Enter:Details | T:Probe | F:Filter | Space:Pause | C:Clear | ,/.:Col | </>:ColW | P:Pane | 0:Reset | /:Omni"
 	drawFooterBar(f.Buffer, rows[1], footerText)
 }
 
