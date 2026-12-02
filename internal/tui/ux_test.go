@@ -10,6 +10,7 @@ import (
 	"github.com/baibeicha/goatui/pkg/driver/input"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -415,4 +416,56 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 	if fm.fields[1].value != "record" {
 		t.Fatalf("expected clicking fieldSelect row to cycle to record, got %q", fm.fields[1].value)
 	}
+
+	// 4. Share modal renders PAC/QR and switches links.
+	sm := newShareModal(share.Bundle{
+		Host:      "192.168.1.10",
+		ProxyAddr: "192.168.1.10:8080",
+		PACURL:    "http://192.168.1.10:9091/proxy.pac",
+		Links: []share.LinkItem{
+			{Name: "mixed-0", Kind: "http", URI: "http://192.168.1.10:8080"},
+			{Name: "edge", Kind: "vless", URI: "vless://11111111-1111-1111-1111-111111111111@example.com:443#edge"},
+		},
+	})
+	sbuf := buffer.NewBuffer(90, 32)
+	sm.View(&tea.Frame{Buffer: sbuf})
+	sText := renderRectText(sbuf, 90, 32)
+	if !strings.Contains(sText, "Share Proxy / PAC & QR") || !strings.Contains(sText, "192.168.1.10:8080") {
+		t.Fatalf("expected shareModal header and proxy URI, got:\n%s", sText)
+	}
+	_, _ = sm.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	if sm.index != 1 {
+		t.Fatalf("expected KeyDown to switch shareModal link index to 1, got %d", sm.index)
+	}
+
+	// 5. Outbound edit modal supports new Phase 2 transport types and fields.
+	var savedOb trectacore.OutboundConfig
+	om := newOutboundEditModal(true, trectacore.OutboundConfig{
+		Name:       "edge-wg",
+		Type:       "wireguard",
+		Endpoint:   "203.0.113.10:51820",
+		PublicKey:  "pub==",
+		PrivateKey: "***",
+		LocalIPs:   []string{"10.0.0.2/32"},
+	}, func(ob trectacore.OutboundConfig) error {
+		savedOb = ob
+		return nil
+	})
+	if om == nil || len(om.fields) < 12 {
+		t.Fatalf("expected extended outbound edit modal fields")
+	}
+	if err := om.onSubmit(fieldsToMap(om.fields)); err != nil {
+		t.Fatalf("outbound modal submit: %v", err)
+	}
+	if savedOb.Type != "wireguard" || savedOb.Endpoint != "203.0.113.10:51820" || len(savedOb.LocalIPs) != 1 {
+		t.Fatalf("unexpected saved outbound from modal: %+v", savedOb)
+	}
+}
+
+func fieldsToMap(fields []formField) map[string]formField {
+	m := make(map[string]formField, len(fields))
+	for _, f := range fields {
+		m[f.key] = f
+	}
+	return m
 }

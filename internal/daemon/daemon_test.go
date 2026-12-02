@@ -344,3 +344,79 @@ func TestDaemonSettingsAPIAndSave(t *testing.T) {
 		t.Fatalf("expected ConfigVersion incremented after live settings update, got %d", d.ConfigVersion())
 	}
 }
+
+func TestDaemonShareEndpointsAndTUNExcludeEndpoint(t *testing.T) {
+	cfg := trectacore.DefaultConfig()
+	cfg.Outbounds = append(cfg.Outbounds, trectacore.OutboundConfig{
+		Name:       "wg-edge",
+		Type:       "wireguard",
+		Endpoint:   "198.51.100.42:51820",
+		PrivateKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		PublicKey:  "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+		LocalIPs:   []string{"10.0.0.2/32"},
+	})
+	cidrs := collectTUNExcludeCIDRs(context.Background(), cfg)
+	foundEndpoint := false
+	for _, c := range cidrs {
+		if c == "198.51.100.42/32" {
+			foundEndpoint = true
+			break
+		}
+	}
+	if !foundEndpoint {
+		t.Fatalf("expected WireGuard Endpoint 198.51.100.42/32 in TUN exclude CIDRs, got %v", cidrs)
+	}
+
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() {
+		_ = app.Close(context.Background())
+	}()
+
+	srv, err := app.Container().Resolve[*web.Server]()
+	if err != nil {
+		t.Fatalf("Resolve web.Server: %v", err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	pacResp, err := http.Get(baseURL + "/proxy.pac?host=192.168.1.50")
+	if err != nil {
+		t.Fatalf("GET /proxy.pac: %v", err)
+	}
+	defer pacResp.Body.Close()
+	pacBody, _ := io.ReadAll(pacResp.Body)
+	if pacResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /proxy.pac status = %d: %s", pacResp.StatusCode, string(pacBody))
+	}
+	if ct := pacResp.Header.Get("Content-Type"); !strings.Contains(ct, "x-ns-proxy-autoconfig") {
+		t.Fatalf("unexpected PAC Content-Type: %q", ct)
+	}
+	if !strings.Contains(string(pacBody), "FindProxyForURL") || !strings.Contains(string(pacBody), "192.168.1.50") {
+		t.Fatalf("unexpected PAC script:\n%s", string(pacBody))
+	}
+
+	shareResp, err := http.Get(baseURL + "/api/v1/share?host=192.168.1.50")
+	if err != nil {
+		t.Fatalf("GET /api/v1/share: %v", err)
+	}
+	defer shareResp.Body.Close()
+	if shareResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/share status = %d", shareResp.StatusCode)
+	}
+	shareBody, _ := io.ReadAll(shareResp.Body)
+	if !strings.Contains(string(shareBody), `"host":"192.168.1.50"`) || !strings.Contains(string(shareBody), `"pac_url":"`) {
+		t.Fatalf("unexpected /api/v1/share JSON:\n%s", string(shareBody))
+	}
+}

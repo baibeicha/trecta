@@ -471,6 +471,23 @@ func (d *Dashboard) OpenOmnibar() {
 			},
 		},
 		{
+			Title:       "Share Proxy / PAC & QR",
+			Description: "Show PAC URL, proxy share links, and Unicode QR codes",
+			Action: func() tea.Cmd {
+				if d.source == nil {
+					return nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				bundle, err := d.source.Share(ctx, "")
+				if err != nil {
+					app.ToastError("Share failed", err.Error())
+					return nil
+				}
+				return window.ShowModal(newShareModal(bundle))
+			},
+		},
+		{
 			Title:       "Clear Traffic Buffer",
 			Description: "Clear buffered rows from the Traffic table",
 			Action: func() tea.Cmd {

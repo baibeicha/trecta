@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sysproxy"
 	"github.com/baibeicha/trecta/internal/tui"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
@@ -78,6 +80,11 @@ func main() {
 	case "exec":
 		if err := runExec(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "exec failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "share":
+		if err := runShare(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "share failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "version", "-v", "--version":
@@ -462,6 +469,68 @@ func runTun(args []string) error {
 	}
 }
 
+func runShare(args []string) error {
+	fs := flag.NewFlagSet("share", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config (auto-discovers trecta.yaml)")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env if omitted)")
+	host := fs.String("host", "", "LAN/public host IP or hostname for shared links and PAC")
+	pacOnly := fs.Bool("pac", false, "print generated proxy.pac script only")
+	qr := fs.Bool("qr", false, "render Unicode QR codes for shared links")
+	jsonOut := fs.Bool("json", false, "output share bundle as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	resolved, hasConfig := config.ResolvePath(*cfgPath)
+	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
+		return err
+	}
+	var cfg *trectacore.Config
+	var err error
+	if hasConfig {
+		cfg, err = config.Load(resolved)
+		if err != nil {
+			return err
+		}
+	} else {
+		cfg = trectacore.DefaultConfig()
+	}
+
+	bundle := share.BuildBundle(cfg, "", *host)
+	if *pacOnly {
+		fmt.Print(bundle.PACScript)
+		return nil
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(bundle)
+	}
+
+	fmt.Printf("Host:       %s\n", bundle.Host)
+	fmt.Printf("Proxy Addr: %s\n", bundle.ProxyAddr)
+	if bundle.PACURL != "" {
+		fmt.Printf("PAC URL:    %s\n", bundle.PACURL)
+	}
+	fmt.Println()
+	if len(bundle.Links) == 0 {
+		fmt.Println("No shareable proxy listeners or outbounds configured.")
+		return nil
+	}
+	for _, item := range bundle.Links {
+		fmt.Printf("[%s] %s\n  %s\n", item.Kind, item.Name, item.URI)
+		if *qr {
+			art, err := share.RenderQRUnicode(item.URI)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "  (qr error: %v)\n", err)
+			} else {
+				fmt.Println(art)
+			}
+		}
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Print(`trecta - modular proxy daemon, TUI & egress gateway
 
@@ -476,10 +545,11 @@ Commands:
   ca          Manage local MITM Root CA (init|install|path)
   tun         Inspect or install Windows Wintun DLL (check|install-wintun)
   exec        Run a command through trecta with VCR record/replay
+  share       Generate PAC script, outbound share URIs, and QR codes
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 
-Flags (start/serve/validate/exec):
+Flags (start/serve/validate/exec/share):
   --config path   Path to trecta YAML/JSON file (auto-discovers trecta.yaml)
   --env path      Path to .env file (auto-discovers .env in cwd or config dir)
 `)

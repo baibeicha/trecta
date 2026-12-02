@@ -103,6 +103,13 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 			poolInfo = fmt.Sprintf("[%s] fail=%d cd=%s", strings.Join(ob.Pool.Members, ", "), ob.Pool.FailThreshold, ob.Pool.Cooldown)
 		case ob.LocalAddr != "":
 			poolInfo = "local=" + ob.LocalAddr
+		case ob.Transport != "":
+			poolInfo = "transport=" + ob.Transport
+		case ob.Method != "":
+			poolInfo = "method=" + ob.Method
+		}
+		if target == "" && ob.Endpoint != "" {
+			target = ob.Endpoint
 		}
 		if target == "" {
 			target = "-"
@@ -218,6 +225,8 @@ func outboundTypeColor(kind string) cell.Color {
 		return cell.ColorHex("#00FF88")
 	case "http", "https", "socks5":
 		return cell.ColorHex("#FFB86C")
+	case "trojan", "vless", "vless-reality", "shadowsocks", "ss2022", "ssh", "wireguard", "masque":
+		return cell.ColorHex("#BD93F9")
 	default:
 		return cell.ColorHex("#D0D0E0")
 	}

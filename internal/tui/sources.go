@@ -16,6 +16,7 @@ import (
 	fgui "github.com/baibeicha/flecta/goatui"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
 )
@@ -34,6 +35,7 @@ type DataSource interface {
 	UpdateSettings(ctx context.Context, patch daemon.SettingsSnapshot) error
 	SaveSettings(ctx context.Context) (string, error)
 	InstallCA(ctx context.Context) (string, error)
+	Share(ctx context.Context, host string) (share.Bundle, error)
 }
 
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
@@ -192,6 +194,13 @@ func (s *DirectSource) InstallCA(_ context.Context) (string, error) {
 		return "", fmt.Errorf("no active daemon")
 	}
 	return s.daemon.InstallUserCA()
+}
+
+func (s *DirectSource) Share(_ context.Context, host string) (share.Bundle, error) {
+	if s.daemon == nil {
+		return share.Bundle{}, fmt.Errorf("no active daemon")
+	}
+	return share.BuildBundle(s.daemon.Config(), "", host), nil
 }
 
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
@@ -403,6 +412,18 @@ func (s *RemoteSource) InstallCA(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return out.CertPath, nil
+}
+
+func (s *RemoteSource) Share(ctx context.Context, host string) (share.Bundle, error) {
+	var out share.Bundle
+	path := "/api/v1/share"
+	if strings.TrimSpace(host) != "" {
+		path += "?host=" + strings.TrimSpace(host)
+	}
+	if err := s.getJSON(ctx, path, &out); err != nil {
+		return share.Bundle{}, err
+	}
+	return out, nil
 }
 
 func (s *RemoteSource) postJSON(ctx context.Context, path string, reqBody any, dst any) error {

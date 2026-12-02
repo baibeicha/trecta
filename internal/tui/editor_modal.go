@@ -467,7 +467,10 @@ func newOutboundEditModal(isNew bool, ob trectacore.OutboundConfig, onSave func(
 	if isNew {
 		title = " Add Outbound "
 	}
-	types := []string{"http", "https", "socks5", "direct", "block", "chain", "pool"}
+	types := []string{
+		"http", "https", "socks5", "direct", "block", "chain", "pool",
+		"trojan", "vless", "vless-reality", "shadowsocks", "ss2022", "ssh", "wireguard", "masque",
+	}
 	typ := strings.ToLower(strings.TrimSpace(ob.Type))
 	if typ == "" {
 		typ = "http"
@@ -492,11 +495,19 @@ func newOutboundEditModal(isNew bool, ob trectacore.OutboundConfig, onSave func(
 	}
 
 	fields := []formField{
-		{key: "name", label: "Name", kind: fieldText, value: ob.Name, hint: "e.g. my-socks-2"},
+		{key: "name", label: "Name", kind: fieldText, value: ob.Name, hint: "e.g. my-vless-1"},
 		{key: "type", label: "Type", kind: fieldSelect, value: typ, options: types},
-		{key: "addr", label: "Addr", kind: fieldText, value: ob.Addr, hint: "host:port for http/https/socks5"},
-		{key: "username", label: "Username", kind: fieldText, value: ob.Username, hint: "optional proxy username"},
+		{key: "addr", label: "Addr", kind: fieldText, value: ob.Addr, hint: "host:port for http/socks5/trojan/vless/ss/ssh/masque"},
+		{key: "username", label: "Username", kind: fieldText, value: ob.Username, hint: "proxy or SSH username"},
 		{key: "password", label: "Password", kind: fieldText, value: ob.Password, hint: "leave *** to keep existing"},
+		{key: "transport", label: "Transport", kind: fieldText, value: ob.Transport, hint: "tcp/tls/ws/splithttp/udp/ip"},
+		{key: "method", label: "Method", kind: fieldText, value: ob.Method, hint: "SS cipher e.g. aes-256-gcm, 2022-blake3-aes-256-gcm"},
+		{key: "uuid", label: "UUID", kind: fieldText, value: ob.UUID, hint: "VLESS UUID (leave *** to keep existing)"},
+		{key: "server_name", label: "ServerName", kind: fieldText, value: ob.ServerName, hint: "TLS/REALITY SNI"},
+		{key: "public_key", label: "PublicKey", kind: fieldText, value: ob.PublicKey, hint: "REALITY or WireGuard peer public key"},
+		{key: "private_key", label: "PrivateKey", kind: fieldText, value: ob.PrivateKey, hint: "WireGuard/SSH key (leave *** to keep existing)"},
+		{key: "endpoint", label: "Endpoint", kind: fieldText, value: ob.Endpoint, hint: "WireGuard endpoint host:port"},
+		{key: "local_ips", label: "LocalIPs", kind: fieldText, value: strings.Join(ob.LocalIPs, ", "), hint: "WireGuard interface CIDRs"},
 		{key: "members", label: "Chain/Pool", kind: fieldText, value: strings.Join(membersOrChain, ", "), hint: "hop/member names for chain/pool"},
 		{key: "strategy", label: "PoolStrategy", kind: fieldSelect, value: strat, options: strategies},
 	}
@@ -513,6 +524,14 @@ func newOutboundEditModal(isNew bool, ob trectacore.OutboundConfig, onSave func(
 		next.Addr = strings.TrimSpace(vals["addr"].value)
 		next.Username = strings.TrimSpace(vals["username"].value)
 		next.Password = vals["password"].value
+		next.Transport = strings.TrimSpace(vals["transport"].value)
+		next.Method = strings.TrimSpace(vals["method"].value)
+		next.UUID = strings.TrimSpace(vals["uuid"].value)
+		next.ServerName = strings.TrimSpace(vals["server_name"].value)
+		next.PublicKey = strings.TrimSpace(vals["public_key"].value)
+		next.PrivateKey = vals["private_key"].value
+		next.Endpoint = strings.TrimSpace(vals["endpoint"].value)
+		next.LocalIPs = splitCSV(vals["local_ips"].value)
 
 		list := splitCSV(vals["members"].value)
 		next.Chain = nil

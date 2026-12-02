@@ -123,6 +123,39 @@ func newOutboundDetailModal(ob trectacore.OutboundConfig, isDefault bool, onEdit
 		{label: "ServerName", value: emptyDash(ob.ServerName)},
 		{label: "Chain Hops", value: joinOrDash(ob.Chain)},
 	}
+	if ob.Transport != "" {
+		fields = append(fields, detailField{label: "Transport", value: ob.Transport})
+	}
+	if ob.Method != "" {
+		fields = append(fields, detailField{label: "Method", value: ob.Method})
+	}
+	if ob.UUID != "" {
+		fields = append(fields, detailField{label: "UUID", value: ob.UUID})
+	}
+	if ob.Flow != "" {
+		fields = append(fields, detailField{label: "Flow", value: ob.Flow})
+	}
+	if ob.Fingerprint != "" {
+		fields = append(fields, detailField{label: "Fingerprint", value: ob.Fingerprint})
+	}
+	if len(ob.ALPN) > 0 {
+		fields = append(fields, detailField{label: "ALPN", value: strings.Join(ob.ALPN, ", ")})
+	}
+	if ob.PublicKey != "" {
+		fields = append(fields, detailField{label: "PublicKey", value: ob.PublicKey})
+	}
+	if ob.Endpoint != "" {
+		fields = append(fields, detailField{label: "Endpoint", value: ob.Endpoint})
+	}
+	if len(ob.LocalIPs) > 0 {
+		fields = append(fields, detailField{label: "LocalIPs", value: strings.Join(ob.LocalIPs, ", ")})
+	}
+	if len(ob.DNSServers) > 0 {
+		fields = append(fields, detailField{label: "DNS", value: strings.Join(ob.DNSServers, ", ")})
+	}
+	if ob.MTU > 0 {
+		fields = append(fields, detailField{label: "MTU", value: strconv.Itoa(ob.MTU)})
+	}
 	if ob.Pool != nil {
 		fields = append(fields,
 			detailField{label: "Pool Strategy", value: emptyDash(ob.Pool.Strategy)},

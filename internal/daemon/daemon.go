@@ -25,6 +25,7 @@ import (
 	"github.com/baibeicha/flecta/web/sse"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
+	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sysproxy"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
@@ -32,6 +33,7 @@ import (
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/tun"
 	corevcr "github.com/baibeicha/trectacore/vcr"
+	"github.com/baibeicha/trectacore/xtransports"
 )
 
 // Options configures the Daemon service.
@@ -163,6 +165,9 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 	}
 
 	var engOpts []trectacore.Option
+	reg := trectacore.DefaultRegistry()
+	xtransports.RegisterAll(reg)
+	engOpts = append(engOpts, trectacore.WithTransportRegistry(reg))
 	var vcrStore corevcr.Store
 	if cfg.VCR.DBPath != "" && cfg.VCR.Mode != "" && !strings.EqualFold(cfg.VCR.Mode, "off") {
 		sq, err := ivcr.OpenSQLite(context.Background(), cfg.VCR.DBPath)
@@ -1219,6 +1224,40 @@ func (d *Daemon) Routes(r *web.Router) {
 		}, sse.WithHeartbeat(15*time.Second))
 	})
 
+	r.GET("/proxy.pac", func(ctx context.Context) error {
+		req := web.Request(ctx)
+		w := web.Response(ctx)
+		if w == nil {
+			return nil
+		}
+		var host, adminHost string
+		if req != nil {
+			adminHost = req.Host
+			host = strings.TrimSpace(req.URL.Query().Get("host"))
+			if host == "" {
+				host = extractHostFromTarget(req.Host)
+			}
+		}
+		bundle := share.BuildBundle(d.Config(), adminHost, host)
+		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(bundle.PACScript))
+		return nil
+	})
+
+	r.GET("/api/v1/share", func(ctx context.Context) (share.Bundle, error) {
+		req := web.Request(ctx)
+		var host, adminHost string
+		if req != nil {
+			adminHost = req.Host
+			host = strings.TrimSpace(req.URL.Query().Get("host"))
+			if host == "" {
+				host = extractHostFromTarget(req.Host)
+			}
+		}
+		return share.BuildBundle(d.Config(), adminHost, host), nil
+	})
+
 	info := openapi.Info{
 		Title:       "trecta Control API",
 		Version:     "0.1.0",
@@ -1310,6 +1349,9 @@ func collectTUNExcludeCIDRs(ctx context.Context, cfg *trectacore.Config) []strin
 	for _, ob := range cfg.Outbounds {
 		if ob.Addr != "" {
 			addHostOrIP(ob.Addr)
+		}
+		if ob.Endpoint != "" {
+			addHostOrIP(ob.Endpoint)
 		}
 	}
 	for _, u := range cfg.DNS.DefaultUpstreams {

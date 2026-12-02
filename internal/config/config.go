@@ -59,6 +59,10 @@ func SaveRoutesOverride(configPath string, ov RoutesOverride) error {
 	for i, ob := range ov.Outbounds {
 		ob.Password = ""
 		ob.Bearer = ""
+		ob.PrivateKey = ""
+		ob.Passphrase = ""
+		ob.PreSharedKey = ""
+		ob.UUID = ""
 		sanitized[i] = ob
 	}
 	ov.Outbounds = sanitized
@@ -167,6 +171,18 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 				}
 				if ob.Bearer == "" {
 					ob.Bearer = prev.Bearer
+				}
+				if ob.PrivateKey == "" {
+					ob.PrivateKey = prev.PrivateKey
+				}
+				if ob.Passphrase == "" {
+					ob.Passphrase = prev.Passphrase
+				}
+				if ob.PreSharedKey == "" {
+					ob.PreSharedKey = prev.PreSharedKey
+				}
+				if ob.UUID == "" {
+					ob.UUID = prev.UUID
 				}
 			}
 			merged[i] = ob
