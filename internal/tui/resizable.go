@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"time"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
@@ -51,7 +52,14 @@ func (p *paneLayout) handleMouse(msg tea.MouseMsg, onDrag func(d paneDivider, x,
 		case input.MouseRelease:
 			p.activeDrag = ""
 			return true
-		case input.MouseDrag, input.MouseMotion:
+		case input.MouseMotion:
+			if msg.Button == input.MouseNone {
+				// Release happened outside terminal bounds or without release sequence.
+				p.activeDrag = ""
+				break
+			}
+			fallthrough
+		case input.MouseDrag:
 			for _, d := range p.dividers {
 				if d.id == p.activeDrag {
 					if onDrag != nil {
@@ -61,6 +69,8 @@ func (p *paneLayout) handleMouse(msg tea.MouseMsg, onDrag func(d paneDivider, x,
 				}
 			}
 			return true
+		case input.MousePress:
+			p.activeDrag = ""
 		}
 	}
 
@@ -107,6 +117,51 @@ func drawDividerHighlight(buf *buffer.Buffer, d paneDivider) {
 			buf.SetRune(x, d.rect.Y, '━', fg, bg, cell.AttrBold)
 		}
 	}
+}
+
+func drawBorderTitle(buf *buffer.Buffer, box buffer.Rect, title string, fg cell.Color, bgOpt ...cell.Color) {
+	if buf == nil || title == "" || box.Width <= 4 {
+		return
+	}
+	bg := cell.DefaultColor()
+	if len(bgOpt) > 0 {
+		bg = bgOpt[0]
+	}
+	clipped := clipRunes(title, box.Width-4)
+	if clipped != "" {
+		buf.SetString(box.X+2, box.Y, clipped, fg, bg, cell.AttrBold)
+	}
+}
+
+func drawClippedLine(buf *buffer.Buffer, x, y, maxW int, text string, fg, bg cell.Color, mod cell.Modifier) {
+	if buf == nil || maxW <= 0 {
+		return
+	}
+	buf.SetString(x, y, clipRunes(text, maxW), fg, bg, mod)
+}
+
+func drawFooterBar(buf *buffer.Buffer, row buffer.Rect, text string) {
+	if buf == nil || row.IsEmpty() {
+		return
+	}
+	bg := cell.Color256(234)
+	fg := cell.Color256(245)
+	buf.SetString(row.X, row.Y, strings.Repeat(" ", row.Width), fg, bg, 0)
+	buf.SetString(row.X, row.Y, clipRunes(text, row.Width), fg, bg, 0)
+}
+
+func clipRunes(s string, maxW int) string {
+	if maxW <= 0 || s == "" {
+		return ""
+	}
+	rs := []rune(s)
+	if len(rs) <= maxW {
+		return s
+	}
+	if maxW <= 3 {
+		return string(rs[:maxW])
+	}
+	return string(rs[:maxW-1]) + "…"
 }
 
 func clampInt(v, lo, hi int) int {
@@ -465,7 +520,7 @@ func (rt *resizableTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 	}
 	if hiCol >= 0 && !area.IsEmpty() {
 		colX, colW := rt.table.ComputeColumnLayout(area.Width)
-		if hiCol < len(colX)-1 {
+		if hiCol < len(colX)-1 && colW[hiCol] > 0 {
 			divX := area.X + colX[hiCol] + colW[hiCol]
 			headerY := area.Y
 			if rt.border.HasOuter {
@@ -475,11 +530,24 @@ func (rt *resizableTable) Draw(buf *buffer.Buffer, area buffer.Rect) {
 			if rt.draggingCol >= 0 {
 				colColor = cell.ColorHex("#00FFAA")
 			}
-			if headerY < area.Bottom() && divX >= area.X && divX < area.Right() {
-				buf.SetRune(divX, headerY, '┃', colColor, cell.DefaultColor(), cell.AttrBold)
-			}
-			if rt.border.HasHeaderSep && headerY+1 < area.Bottom() && divX >= area.X && divX < area.Right() {
-				buf.SetRune(divX, headerY+1, '╋', colColor, cell.DefaultColor(), cell.AttrBold)
+			if divX >= area.X && divX < area.Right() {
+				if headerY < area.Bottom() {
+					buf.SetRune(divX, headerY, '┃', colColor, cell.DefaultColor(), cell.AttrBold)
+				}
+				bodyStart := headerY + 1
+				if rt.border.HasHeaderSep && headerY+1 < area.Bottom() {
+					buf.SetRune(divX, headerY+1, '╋', colColor, cell.DefaultColor(), cell.AttrBold)
+					bodyStart = headerY + 2
+				}
+				if rt.draggingCol >= 0 {
+					endY := area.Bottom()
+					if rt.border.HasOuter && endY > bodyStart {
+						endY--
+					}
+					for y := bodyStart; y < endY; y++ {
+						buf.SetRune(divX, y, '┃', colColor, cell.DefaultColor(), cell.AttrBold)
+					}
+				}
 			}
 		}
 	}
@@ -496,6 +564,9 @@ func (rt *resizableTable) colDividerAt(area buffer.Rect, x, y int) int {
 	inHeaderBand := y == headerY || (rt.border.HasHeaderSep && y == headerY+1)
 	colX, colW := rt.table.ComputeColumnLayout(area.Width)
 	for i := 0; i < len(colX)-1; i++ {
+		if colW[i] <= 0 {
+			continue
+		}
 		divX := area.X + colX[i] + colW[i]
 		if inHeaderBand {
 			if x >= divX-1 && x <= divX+1 {
@@ -517,13 +588,22 @@ func (rt *resizableTable) HandleMouse(msg tea.MouseMsg, area buffer.Rect) (bool,
 			rt.draggingCol = -1
 			rt.hoverCol = rt.colDividerAt(area, msg.X, msg.Y)
 			return true, -1
-		case input.MouseDrag, input.MouseMotion:
+		case input.MouseMotion:
+			if msg.Button == input.MouseNone {
+				rt.draggingCol = -1
+				rt.hoverCol = rt.colDividerAt(area, msg.X, msg.Y)
+				break
+			}
+			fallthrough
+		case input.MouseDrag:
 			delta := msg.X - rt.dragLastX
 			if delta != 0 {
 				rt.resizeDivider(rt.draggingCol, delta)
 				rt.dragLastX = msg.X
 			}
 			return true, -1
+		case input.MousePress:
+			rt.draggingCol = -1
 		}
 	}
 
@@ -533,6 +613,7 @@ func (rt *resizableTable) HandleMouse(msg tea.MouseMsg, area buffer.Rect) (bool,
 	}
 
 	if area.IsEmpty() || !area.Contains(msg.X, msg.Y) {
+		rt.hoverCol = -1
 		return false, -1
 	}
 

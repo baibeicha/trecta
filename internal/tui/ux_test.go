@@ -310,3 +310,109 @@ func TestSettingsScreenToggleCycleAndResize(t *testing.T) {
 		t.Fatalf("leftPct after '0' = %d, want %d", s.leftPct, defaultSettingsLeftPct)
 	}
 }
+
+func renderRectText(buf *buffer.Buffer, w, h int) string {
+	var rendered strings.Builder
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := buf.Cell(x, y)
+			if c != nil && c.Rune != 0 {
+				rendered.WriteRune(c.Rune)
+			} else {
+				rendered.WriteRune(' ')
+			}
+		}
+		rendered.WriteRune('\n')
+	}
+	return rendered.String()
+}
+
+func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
+	// 1. Traffic screen border titles and mouse panel focus.
+	ts := newTrafficScreen("in-process", nil)
+	buf := buffer.NewBuffer(140, 32)
+	ts.View(&tea.Frame{Buffer: buf})
+	tText := renderRectText(buf, 140, 32)
+	for _, want := range []string{"Engine Status", "Selected & Layout", "Live Traffic [LIVE]"} {
+		if !strings.Contains(tText, want) {
+			t.Fatalf("expected border title %q on Traffic screen, got:\n%s", want, tText)
+		}
+	}
+
+	// Click Status box -> focuses panel 0 cleanly.
+	_, _ = ts.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: ts.lastStatusArea.X + 2, Y: ts.lastStatusArea.Y + 2,
+		Button: input.MouseLeft, Action: input.MousePress,
+	}})
+	if ts.focusedPanel != 0 {
+		t.Fatalf("expected clicking Engine Status to focus panel 0, got %d", ts.focusedPanel)
+	}
+
+	// Drag column divider between Proto (w=9) and Method (w=10) via mouse.
+	colX, colW := ts.table.table.ComputeColumnLayout(ts.lastTableArea.Width)
+	div0X := ts.lastTableArea.X + colX[0] + colW[0]
+	headerY := ts.lastTableArea.Y
+	_, _ = ts.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: div0X, Y: headerY, Button: input.MouseLeft, Action: input.MousePress,
+	}})
+	if !ts.table.IsDraggingCol() {
+		t.Fatal("expected table column drag to start on divider press")
+	}
+	_, _ = ts.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: div0X + 3, Y: headerY, Button: input.MouseLeft, Action: input.MouseDrag,
+	}})
+	if ts.table.cols[0].Width != 12 {
+		t.Fatalf("expected col 0 width=12 after +3 drag, got %d", ts.table.cols[0].Width)
+	}
+	// MouseMotion with MouseNone simulates release lost outside terminal -> cleanly stops drag!
+	_, _ = ts.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: div0X + 5, Y: headerY, Button: input.MouseNone, Action: input.MouseMotion,
+	}})
+	if ts.table.IsDraggingCol() || ts.table.cols[0].Width != 12 {
+		t.Fatalf("expected MouseMotion(MouseNone) to release drag cleanly without moving width (dragging=%v width=%d)", ts.table.IsDraggingCol(), ts.table.cols[0].Width)
+	}
+
+	// 2. Routes screen border titles + Space toggle on SSRF panel.
+	var updates int
+	var toggledDeny bool
+	rs := newRoutesScreen(nil, func(patch daemon.RoutesSnapshot) error {
+		updates++
+		toggledDeny = patch.SSRF.DenyPrivateNetworks
+		return nil
+	})
+	_, _ = rs.Update(routesMsg{routes: daemon.RoutesSnapshot{DefaultOutbound: "direct"}})
+	rbuf := buffer.NewBuffer(140, 32)
+	rs.View(&tea.Frame{Buffer: rbuf})
+	rText := renderRectText(rbuf, 140, 32)
+	for _, want := range []string{"SSRF & Policy", "Outbounds & Pools", "Routing Rules"} {
+		if !strings.Contains(rText, want) {
+			t.Fatalf("expected border title %q on Routes screen, got:\n%s", want, rText)
+		}
+	}
+	rs.focusedPanel = 0
+	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeySpace}})
+	if updates != 1 || !toggledDeny {
+		t.Fatalf("expected Space on SSRF panel to toggle DenyPrivateNetworks, got updates=%d val=%v", updates, toggledDeny)
+	}
+
+	// 3. formModal Ctrl+U clears text and clicking fieldSelect cycles option.
+	fm := newFormModal(" Test Modal ", []formField{
+		{key: "name", label: "Name", kind: fieldText, value: "hello"},
+		{key: "mode", label: "Mode", kind: fieldSelect, value: "off", options: []string{"off", "record"}},
+	}, nil)
+	fbuf := buffer.NewBuffer(100, 24)
+	fm.View(&tea.Frame{Buffer: fbuf})
+	_, _ = fm.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'u', Mod: input.ModCtrl}})
+	if fm.fields[0].value != "" {
+		t.Fatalf("expected Ctrl+U to clear text field, got %q", fm.fields[0].value)
+	}
+	if fm.fieldY[1] < 0 {
+		t.Fatalf("expected valid Y coordinate for field 1")
+	}
+	_, _ = fm.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: 15, Y: fm.fieldY[1], Button: input.MouseLeft, Action: input.MousePress,
+	}})
+	if fm.fields[1].value != "record" {
+		t.Fatalf("expected clicking fieldSelect row to cycle to record, got %q", fm.fields[1].value)
+	}
+}

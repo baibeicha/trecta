@@ -939,8 +939,8 @@ func (s *settingsScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, div)
 	}
 
-	footerText := " Space:Toggle | Enter:Edit | W:Save | I:InstallCA | R:Reload | [/]:Split | </>:Col | 0:Reset | /:Omni"
-	f.Buffer.SetString(rows[1].X, rows[1].Y, footerText, cell.Color256(245), cell.Color256(234), 0)
+	footerText := " Space:Toggle | Enter:Edit | W:Save | I:InstallCA | R:Reload | [/]:Split | ,/.:Col | </>:ColW | 0:Reset | /:Omni"
+	drawFooterBar(f.Buffer, rows[1], footerText)
 }
 
 func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
@@ -984,12 +984,13 @@ func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
 		add("STATUS: "+s.statusNote, cell.ColorHex("#00FF88"), true)
 	}
 
+	maxW := max(1, r.Width-2)
 	for i := 0; i < r.Height && i < len(lines); i++ {
 		mod := cell.AttrNone
 		if lines[i].bold {
 			mod = cell.AttrBold
 		}
-		buf.SetString(r.X+1, r.Y+i, lines[i].text, lines[i].color, cell.DefaultColor(), mod)
+		drawClippedLine(buf, r.X+1, r.Y+i, maxW, lines[i].text, lines[i].color, cell.DefaultColor(), mod)
 	}
 }
 
@@ -1070,15 +1071,4 @@ func emptyFallback(s, fallback string) string {
 		return fallback
 	}
 	return s
-}
-
-func drawBorderTitle(buf *buffer.Buffer, box buffer.Rect, title string, fg cell.Color) {
-	if buf == nil || title == "" || box.Width <= 4 {
-		return
-	}
-	maxW := box.Width - 4
-	if len(title) > maxW {
-		title = title[:maxW]
-	}
-	buf.SetString(box.X+2, box.Y, title, fg, cell.DefaultColor(), cell.AttrBold)
 }

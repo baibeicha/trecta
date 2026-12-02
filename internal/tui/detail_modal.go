@@ -317,10 +317,8 @@ func (m *detailModal) View(f *tea.Frame) {
 	box := style.NewStyle().
 		Border(style.BorderRounded).
 		BorderForeground(cell.ColorHex("#00D2FF"))
-	box.Draw(f.Buffer, area, m.title)
-	if area.Width > len(m.title)+4 {
-		f.Buffer.SetString(area.X+2, area.Y, m.title, cell.ColorHex("#00D2FF"), cell.Color256(235), cell.AttrBold)
-	}
+	box.Draw(f.Buffer, area, "")
+	drawBorderTitle(f.Buffer, area, m.title, cell.ColorHex("#00D2FF"), cell.Color256(235))
 
 	inner := area.Inset(1, 1)
 	if inner.IsEmpty() {
@@ -341,7 +339,7 @@ func (m *detailModal) View(f *tea.Frame) {
 			break
 		}
 		ln := m.lines[idx]
-		f.Buffer.SetString(inner.X+1, inner.Y+row, ln.text, ln.color, cell.Color256(235), 0)
+		drawClippedLine(f.Buffer, inner.X+1, inner.Y+row, max(1, inner.Width-2), ln.text, ln.color, cell.Color256(235), 0)
 	}
 
 	footerY := inner.Bottom() - 1
@@ -356,7 +354,7 @@ func (m *detailModal) View(f *tea.Frame) {
 		extra += " | " + m.statusNote
 	}
 	hint := fmt.Sprintf(" [Up/Down/PgUp/PgDn] Scroll (%d/%d)%s | [Esc/Enter/Q] Close", min(m.scroll+viewH, len(m.lines)), len(m.lines), extra)
-	f.Buffer.SetString(inner.X, footerY, hint, cell.Color256(245), cell.Color256(234), 0)
+	drawFooterBar(f.Buffer, buffer.NewRect(inner.X, footerY, inner.Width, 1), hint)
 }
 
 func buildEventCURL(ev pipeline.TrafficEvent) string {

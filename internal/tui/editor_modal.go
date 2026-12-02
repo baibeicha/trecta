@@ -142,8 +142,17 @@ func (m *formModal) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			for i, fy := range m.fieldY {
 				if msg.Y == fy {
 					m.focused = i
-					if m.fields[i].kind == fieldBool {
+					switch m.fields[i].kind {
+					case fieldBool:
 						m.fields[i].boolVal = !m.fields[i].boolVal
+					case fieldSelect:
+						opts := m.fields[i].options
+						if len(opts) > 0 {
+							idx := slices.Index(opts, m.fields[i].value)
+							m.fields[i].value = opts[(idx+1)%len(opts)]
+						}
+					case fieldText:
+						m.fields[i].cursor = len([]rune(m.fields[i].value))
 					}
 					break
 				}
@@ -193,12 +202,19 @@ func (m *formModal) editTextField(f *formField, k input.Key) {
 		f.cursor++
 		f.value = string(runes)
 	case input.KeyRune:
-		if k.HasCtrl() || k.HasAlt() || k.Rune == 0 {
+		if k.HasCtrl() {
+			switch k.Rune {
+			case 'u':
+				f.value = ""
+				f.cursor = 0
+			case 'a':
+				f.cursor = 0
+			case 'e':
+				f.cursor = len(runes)
+			}
 			return
 		}
-		if k.Rune == 'u' && k.HasCtrl() {
-			f.value = ""
-			f.cursor = 0
+		if k.HasAlt() || k.Rune == 0 {
 			return
 		}
 		runes = insertRune(runes, f.cursor, k.Rune)
@@ -243,10 +259,8 @@ func (m *formModal) View(f *tea.Frame) {
 	box := style.NewStyle().
 		Border(style.BorderRounded).
 		BorderForeground(cell.ColorHex("#00FFAA"))
-	box.Draw(f.Buffer, area, m.title)
-	if area.Width > len(m.title)+4 {
-		f.Buffer.SetString(area.X+2, area.Y, m.title, cell.ColorHex("#00FFAA"), cell.Color256(235), cell.AttrBold)
-	}
+	box.Draw(f.Buffer, area, "")
+	drawBorderTitle(f.Buffer, area, m.title, cell.ColorHex("#00FFAA"), cell.Color256(235))
 
 	inner := area.Inset(1, 1)
 	if inner.IsEmpty() {
@@ -341,8 +355,8 @@ func (m *formModal) View(f *tea.Frame) {
 	}
 
 	hintY := inner.Bottom() - 1
-	hint := " [Up/Down/Tab] Field | [Space/Left/Right] Toggle/Select | [Enter/Ctrl+S] Apply | [Esc] Cancel"
-	f.Buffer.SetString(inner.X, hintY, hint, cell.Color256(245), cell.Color256(234), 0)
+	hint := " [Up/Down/Tab] Field | [Space/Click] Toggle | [Ctrl+U/A/E] Edit | [Enter] Apply | [Esc] Cancel"
+	drawFooterBar(f.Buffer, buffer.NewRect(inner.X, hintY, inner.Width, 1), hint)
 }
 
 func formatEditableText(val string, cursor int, focused bool, maxW int, hint string) string {

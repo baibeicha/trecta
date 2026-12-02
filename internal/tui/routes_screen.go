@@ -38,10 +38,12 @@ type routesScreen struct {
 	outboundsPct int
 	panes        paneLayout
 
-	lastObArea buffer.Rect
-	lastRtArea buffer.Rect
-	obDblClick doubleClickTracker
-	rtDblClick doubleClickTracker
+	lastSSRFArea buffer.Rect
+	lastObArea   buffer.Rect
+	lastRtArea   buffer.Rect
+	ssrfDblClick doubleClickTracker
+	obDblClick   doubleClickTracker
+	rtDblClick   doubleClickTracker
 }
 
 func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) error) *routesScreen {
@@ -55,6 +57,7 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		focusedPanel: 2,
 		ssrfHeight:   defaultSSRFHeight,
 		outboundsPct: defaultOutboundsPct,
+		ssrfDblClick: newDoubleClickTracker(),
 		obDblClick:   newDoubleClickTracker(),
 		rtDblClick:   newDoubleClickTracker(),
 	}
@@ -464,7 +467,11 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		case input.KeyDelete:
 			s.deleteFocused()
 		case input.KeySpace:
-			s.setDefaultSelectedOutbound()
+			if s.focusedPanel == 0 {
+				s.toggleSSRFPrivate()
+			} else {
+				s.setDefaultSelectedOutbound()
+			}
 		case input.KeyUp:
 			if msg.Key.HasShift() && s.focusedPanel == 2 {
 				s.moveFocusedRoute(-1)
@@ -611,6 +618,16 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			return s, nil
 		}
 
+		if msg.Action == input.MousePress && msg.Button == input.MouseLeft && s.lastSSRFArea.Contains(msg.X, msg.Y) {
+			s.focusedPanel = 0
+			if s.ssrfDblClick.click(0) {
+				if cmd := s.openSelectedDetail(); cmd != nil {
+					return s, cmd
+				}
+			}
+			return s, nil
+		}
+
 	case routesMsg:
 		if msg.err != "" {
 			s.loadErr = msg.err
@@ -654,6 +671,7 @@ func (s *routesScreen) View(f *tea.Frame) {
 	s.panes.addDivider(div2)
 
 	// SSRF summary box
+	s.lastSSRFArea = rows[0]
 	ssrfBorder := cell.ColorHex("#00FF88")
 	if s.focusedPanel == 0 {
 		ssrfBorder = cell.ColorHex("#00FFAA")
@@ -661,9 +679,11 @@ func (s *routesScreen) View(f *tea.Frame) {
 	ssrfBox := style.NewStyle().
 		Border(style.BorderRounded).
 		BorderForeground(ssrfBorder)
-	ssrfBox.Draw(f.Buffer, rows[0], " SSRF & Policy ")
+	ssrfBox.Draw(f.Buffer, rows[0], "")
+	drawBorderTitle(f.Buffer, rows[0], " SSRF & Policy (Space:Toggle, Enter:Edit) ", ssrfBorder)
 	ssrfInner := rows[0].Inset(1, 1)
 	if !ssrfInner.IsEmpty() {
+		maxSSRFW := max(1, ssrfInner.Width-2)
 		denyPriv := "disabled"
 		denyColor := cell.ColorHex("#FFB86C")
 		if s.snapshot.SSRF.DenyPrivateNetworks {
@@ -671,17 +691,17 @@ func (s *routesScreen) View(f *tea.Frame) {
 			denyColor = cell.ColorHex("#00FF88")
 		}
 		line1 := fmt.Sprintf("DenyPrivateNetworks: %s  |  DefaultOutbound: %s", denyPriv, emptyDash(s.snapshot.DefaultOutbound))
-		f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y, line1, denyColor, cell.DefaultColor(), 0)
+		drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y, maxSSRFW, line1, denyColor, cell.DefaultColor(), 0)
 		if ssrfInner.Height > 1 {
 			line2 := fmt.Sprintf("AllowCIDRs: [%s]  |  DenyCIDRs: [%s]",
 				strings.Join(s.snapshot.SSRF.AllowCIDRs, ", "),
 				strings.Join(s.snapshot.SSRF.DenyCIDRs, ", "))
-			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+1, line2, cell.ColorHex("#D0D0E0"), cell.DefaultColor(), 0)
+			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+1, maxSSRFW, line2, cell.ColorHex("#D0D0E0"), cell.DefaultColor(), 0)
 		}
 		if s.loadErr != "" && ssrfInner.Height > 2 {
-			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+2, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
+			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+2, maxSSRFW, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
 		} else if s.statusNote != "" && ssrfInner.Height > 2 {
-			f.Buffer.SetString(ssrfInner.X+1, ssrfInner.Y+2, s.statusNote, cell.ColorHex("#00FF88"), cell.DefaultColor(), 0)
+			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+2, maxSSRFW, s.statusNote, cell.ColorHex("#00FF88"), cell.DefaultColor(), 0)
 		}
 	}
 
@@ -691,7 +711,8 @@ func (s *routesScreen) View(f *tea.Frame) {
 		obBorder = cell.ColorHex("#00FFAA")
 	}
 	obBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(obBorder)
-	obBox.Draw(f.Buffer, rows[1], " Outbounds & Pools (* = default) ")
+	obBox.Draw(f.Buffer, rows[1], "")
+	drawBorderTitle(f.Buffer, rows[1], " Outbounds & Pools (* = default) ", obBorder)
 	s.lastObArea = rows[1].Inset(1, 1)
 	if !s.lastObArea.IsEmpty() {
 		s.outboundsTbl.Draw(f.Buffer, s.lastObArea)
@@ -703,7 +724,8 @@ func (s *routesScreen) View(f *tea.Frame) {
 		rtBorder = cell.ColorHex("#00FFAA")
 	}
 	rtBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(rtBorder)
-	rtBox.Draw(f.Buffer, rows[2], " Routing Rules ")
+	rtBox.Draw(f.Buffer, rows[2], "")
+	drawBorderTitle(f.Buffer, rows[2], " Routing Rules ", rtBorder)
 	s.lastRtArea = rows[2].Inset(1, 1)
 	if !s.lastRtArea.IsEmpty() {
 		s.routesTbl.Draw(f.Buffer, s.lastRtArea)
@@ -716,8 +738,8 @@ func (s *routesScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, div2)
 	}
 
-	footerText := " Enter:Info | E:Edit | A:Add | X:Del | W:Save | *:Def | K/J:Move | P:Pane | </>:Col | {/}:H | /:Omni"
-	f.Buffer.SetString(rows[3].X, rows[3].Y, footerText, cell.Color256(245), cell.Color256(234), 0)
+	footerText := " Enter:Info | Space:Toggle/Def | E:Edit | A:Add | X:Del | W:Save | K/J:Move | P:Pane | </>:Col | {/}:H | /:Omni"
+	drawFooterBar(f.Buffer, rows[3], footerText)
 }
 
 func formatSubjectOrProcess(m trectacore.MatchRule) string {

@@ -46,6 +46,8 @@ type trafficScreen struct {
 	topLeftHeightPct int
 	focusedPanel     int // 0: Engine Status, 1: Selected / Mode, 2: Live Traffic
 	panes            paneLayout
+	lastStatusArea   buffer.Rect
+	lastSelArea      buffer.Rect
 	lastTableArea    buffer.Rect
 	dblClick         doubleClickTracker
 }
@@ -363,12 +365,23 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 
 		if handled, clickedRow := s.table.HandleMouse(msg, s.lastTableArea); handled {
+			s.focusedPanel = 2
 			if clickedRow >= 0 && s.dblClick.click(clickedRow) {
 				if ev, ok := s.eventAtDisplayRow(clickedRow); ok {
 					return s, window.ShowModal(newTrafficDetailModal(ev))
 				}
 			}
 			return s, nil
+		}
+		if msg.Action == input.MousePress && msg.Button == input.MouseLeft {
+			switch {
+			case s.lastStatusArea.Contains(msg.X, msg.Y):
+				s.focusedPanel = 0
+			case s.lastSelArea.Contains(msg.X, msg.Y):
+				s.focusedPanel = 1
+			case s.lastTableArea.Contains(msg.X, msg.Y):
+				s.focusedPanel = 2
+			}
 		}
 
 	case trafficEventMsg:
@@ -491,10 +504,16 @@ func (s *trafficScreen) View(f *tea.Frame) {
 	s.panes.addDivider(tbDiv)
 
 	// Top-left: Engine Status
+	s.lastStatusArea = leftRows[0]
+	statusColor := s.panelBorderColor(0, "#00FF88")
+	if s.connErr != "" && s.focusedPanel != 0 {
+		statusColor = cell.ColorHex("#FF5555")
+	}
 	sideBox := style.NewStyle().
 		Border(style.BorderRounded).
-		BorderForeground(s.panelBorderColor(0, "#00FF88"))
-	sideBox.Draw(f.Buffer, leftRows[0], " Engine Status ")
+		BorderForeground(statusColor)
+	sideBox.Draw(f.Buffer, leftRows[0], "")
+	drawBorderTitle(f.Buffer, leftRows[0], " Engine Status ", statusColor)
 
 	sideInner := leftRows[0].Inset(1, 1)
 	if !sideInner.IsEmpty() {
@@ -533,19 +552,23 @@ func (s *trafficScreen) View(f *tea.Frame) {
 				mod   cell.Modifier
 			}{"Err: " + s.connErr, cell.ColorHex("#FF5555"), 0})
 		}
+		maxLineW := max(1, sideInner.Width-2)
 		for i, ln := range lines {
 			if i >= sideInner.Height {
 				break
 			}
-			f.Buffer.SetString(sideInner.X+1, sideInner.Y+i, ln.text, ln.color, cell.DefaultColor(), ln.mod)
+			drawClippedLine(f.Buffer, sideInner.X+1, sideInner.Y+i, maxLineW, ln.text, ln.color, cell.DefaultColor(), ln.mod)
 		}
 	}
 
 	// Bottom-left: Selected / Mode
+	s.lastSelArea = leftRows[1]
+	selColor := s.panelBorderColor(1, "#4A4B68")
 	selBox := style.NewStyle().
 		Border(style.BorderRounded).
-		BorderForeground(s.panelBorderColor(1, "#4A4B68"))
-	selBox.Draw(f.Buffer, leftRows[1], " Selected / Mode ")
+		BorderForeground(selColor)
+	selBox.Draw(f.Buffer, leftRows[1], "")
+	drawBorderTitle(f.Buffer, leftRows[1], " Selected & Layout ", selColor)
 
 	selInner := leftRows[1].Inset(1, 1)
 	if !selInner.IsEmpty() {
@@ -595,11 +618,12 @@ func (s *trafficScreen) View(f *tea.Frame) {
 				color cell.Color
 			}{"No event selected", cell.Color256(245)})
 		}
+		maxSelW := max(1, selInner.Width-2)
 		for i, ln := range selLines {
 			if i >= selInner.Height {
 				break
 			}
-			f.Buffer.SetString(selInner.X+1, selInner.Y+i, ln.text, ln.color, cell.DefaultColor(), 0)
+			drawClippedLine(f.Buffer, selInner.X+1, selInner.Y+i, maxSelW, ln.text, ln.color, cell.DefaultColor(), 0)
 		}
 	}
 
@@ -609,12 +633,14 @@ func (s *trafficScreen) View(f *tea.Frame) {
 		tableTitle = " Live Traffic [PAUSED] "
 	}
 	if s.filterText != "" {
-		tableTitle = fmt.Sprintf(" Live Traffic (%d/%d) ", len(s.filtered), len(s.events))
+		tableTitle = fmt.Sprintf(" Live Traffic (%d/%d) [FILTER] ", len(s.filtered), len(s.events))
 	}
+	tblColor := s.panelBorderColor(2, "#7D56F4")
 	tableBox := style.NewStyle().
 		Border(style.BorderRounded).
-		BorderForeground(s.panelBorderColor(2, "#7D56F4"))
-	tableBox.Draw(f.Buffer, cols[1], tableTitle)
+		BorderForeground(tblColor)
+	tableBox.Draw(f.Buffer, cols[1], "")
+	drawBorderTitle(f.Buffer, cols[1], tableTitle, tblColor)
 	tableInner := cols[1].Inset(1, 1)
 	if !tableInner.IsEmpty() && (s.filterMode || s.filterText != "") && tableInner.Height > 3 {
 		filterRect := buffer.NewRect(tableInner.X, tableInner.Y, tableInner.Width, 1)
@@ -623,7 +649,7 @@ func (s *trafficScreen) View(f *tea.Frame) {
 		if s.filterMode {
 			cursor = "|"
 		}
-		f.Buffer.SetString(filterRect.X+1, filterRect.Y, fmt.Sprintf("Filter: %s%s  (Enter:Keep | Esc:Clear)", s.filterText, cursor), cell.ColorHex("#00FFAA"), cell.Color256(235), cell.AttrBold)
+		drawClippedLine(f.Buffer, filterRect.X+1, filterRect.Y, max(1, filterRect.Width-2), fmt.Sprintf("Filter: %s%s  (Enter:Keep | Esc:Clear)", s.filterText, cursor), cell.ColorHex("#00FFAA"), cell.Color256(235), cell.AttrBold)
 		tableInner = buffer.NewRect(tableInner.X, tableInner.Y+1, tableInner.Width, tableInner.Height-1)
 	}
 	s.lastTableArea = tableInner
@@ -639,7 +665,7 @@ func (s *trafficScreen) View(f *tea.Frame) {
 	}
 
 	footerText := " Enter:Details | F:Filter | Space:Pause | C:Clear | ,/.:Col | </>:ColW | P:Pane | [/]/ {/}:Resize | 0:Reset | /:Omni"
-	f.Buffer.SetString(rows[1].X, rows[1].Y, footerText, cell.Color256(245), cell.Color256(234), 0)
+	drawFooterBar(f.Buffer, rows[1], footerText)
 }
 
 func onOff(b bool) string {
