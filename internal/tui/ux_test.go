@@ -461,16 +461,18 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 		t.Fatalf("unexpected saved outbound from modal: %+v", savedOb)
 	}
 
-	// 6. Dedicated Share tab screen renders targets + QR and toggles outbounds.
+	// 6. Dedicated Share tab screen renders targets + QR, resizes panes, zooms, and never puts "..." in QR.
 	sh := newShareScreen(func(host string) (share.Bundle, error) {
 		if host == "" {
 			host = "192.168.1.10"
 		}
+		cfg := trectacore.DefaultConfig()
+		cfgURI, _ := share.ExportConfigURI(cfg, false)
 		return share.Bundle{
 			Host:      host,
 			ProxyAddr: host + ":8080",
 			PACURL:    "http://" + host + ":9091/proxy.pac",
-			ConfigURI: "trecta://config?v=1&data=H4sIAAAAAAAAA6tWKkktLlGyUqoFAA==",
+			ConfigURI: cfgURI,
 			Links: []share.LinkItem{
 				{Name: "mixed (HTTP)", Kind: "http", Scope: "listener", URI: "http://" + host + ":8080"},
 				{Name: "edge", Kind: "vless", Scope: "outbound", URI: "vless://11111111-1111-1111-1111-111111111111@example.com:443#edge"},
@@ -480,8 +482,22 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 	shBuf := buffer.NewBuffer(120, 32)
 	sh.View(&tea.Frame{Buffer: shBuf})
 	shText := renderRectText(shBuf, 120, 32)
-	if !strings.Contains(shText, "Share Targets") || !strings.Contains(shText, "QR Code & Details") || !strings.Contains(shText, "PAC Auto-Config") {
+	if !strings.Contains(shText, "Share Targets") || !strings.Contains(shText, "PAC Auto-Config") {
 		t.Fatalf("expected Share tab panes and PAC Auto-Config item, got:\n%s", shText)
+	}
+	prevPct := sh.leftPct
+	_, _ = sh.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: ']'}})
+	if sh.leftPct != prevPct+4 {
+		t.Fatalf("expected ']' to widen leftPct from %d to %d, got %d", prevPct, prevPct+4, sh.leftPct)
+	}
+	_, _ = sh.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'z'}})
+	if !sh.zoomQR {
+		t.Fatalf("expected 'z' to enable QR zoom mode")
+	}
+	sh.View(&tea.Frame{Buffer: shBuf})
+	_, _ = sh.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '0'}})
+	if sh.zoomQR || sh.leftPct != defaultShareLeftPct {
+		t.Fatalf("expected '0' to reset Share layout, got zoom=%v leftPct=%d", sh.zoomQR, sh.leftPct)
 	}
 	_, _ = sh.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'o'}})
 	if !sh.includeObs {

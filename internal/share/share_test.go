@@ -62,9 +62,9 @@ func TestBuildBundlePACLinksAndQR(t *testing.T) {
 		t.Fatalf("expected both column headers in RenderQRGrid, got:\n%s", grid)
 	}
 
-	// Full config URI round-trip (with and without secrets).
+	// Full config URI round-trip (compact TRECTA://C1/... QR-Alphanumeric format).
 	secURI, err := ExportConfigURI(cfg, true)
-	if err != nil || !strings.HasPrefix(secURI, "trecta://config?v=1&data=") {
+	if err != nil || !strings.HasPrefix(secURI, "TRECTA://C1/") {
 		t.Fatalf("ExportConfigURI failed: %v %q", err, secURI)
 	}
 	restored, err := ImportConfigURI(secURI)
@@ -72,7 +72,7 @@ func TestBuildBundlePACLinksAndQR(t *testing.T) {
 		t.Fatalf("ImportConfigURI failed: %v", err)
 	}
 	if len(restored.Outbounds) != len(cfg.Outbounds) || len(restored.Routes) != len(cfg.Routes) {
-		t.Fatalf("restored config mismatch: %+v", restored)
+		t.Fatalf("restored config mismatch: got outbounds=%d routes=%d want=%d/%d", len(restored.Outbounds), len(restored.Routes), len(cfg.Outbounds), len(cfg.Routes))
 	}
 	if _, err := RenderQRUnicode(secURI); err != nil {
 		t.Fatalf("expected full config URI to fit in QR code, err=%v (len=%d)", err, len(secURI))

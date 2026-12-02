@@ -7,6 +7,7 @@ import (
 
 	"github.com/baibeicha/flecta/events"
 	fgui "github.com/baibeicha/flecta/goatui"
+	"github.com/baibeicha/flecta/web"
 	"github.com/baibeicha/goatui"
 	"github.com/baibeicha/goatui/pkg/driver/input"
 	"github.com/baibeicha/goatui/pkg/tea"
@@ -180,9 +181,13 @@ func (d *Dashboard) toastResult(err error, errTitle, okTitle, okDesc, fallbackDe
 }
 
 // NewDirectDashboard constructs a Dashboard for `trecta start` using the
-// in-process *daemon.Daemon and *events.Bus.
-func NewDirectDashboard(d *daemon.Daemon, bus *events.Bus, sender fgui.Sender) *Dashboard {
-	return NewDashboard(NewDirectSource(d, bus), sender)
+// in-process *daemon.Daemon, *events.Bus, and optional *web.Server.
+func NewDirectDashboard(d *daemon.Daemon, bus *events.Bus, sender fgui.Sender, srv *web.Server) *Dashboard {
+	var addrFn func() string
+	if srv != nil {
+		addrFn = srv.Addr
+	}
+	return NewDashboard(NewDirectSource(d, bus, addrFn), sender)
 }
 
 // RegisterTabs implements fgui.TabProvider.

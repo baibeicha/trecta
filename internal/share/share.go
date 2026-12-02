@@ -4,7 +4,9 @@ package share
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/baibeicha/trectacore"
@@ -484,7 +487,7 @@ func truncateRunes(s string, maxLen int) string {
 	return string(r[:maxLen-3]) + "..."
 }
 
-// ConfigPayload is the portable routing/proxy configuration embedded in trecta://config URIs.
+// ConfigPayload is the portable routing/proxy configuration embedded in trecta config URIs.
 type ConfigPayload struct {
 	Version         int                         `json:"v"`
 	DefaultOutbound string                      `json:"default_outbound,omitempty"`
@@ -495,60 +498,277 @@ type ConfigPayload struct {
 	Subjects        []trectacore.SubjectConfig  `json:"subjects,omitempty"`
 }
 
-// ExportConfigURI encodes cfg's routing, DNS, SSRF, and outbounds into a compact
-// gzip+base64url trecta://config?v=1&data=... URI suitable for QR codes or sharing.
+type compactSSRF struct {
+	Deny  *bool    `json:"p,omitempty"`
+	Allow []string `json:"a,omitempty"`
+	Block []string `json:"b,omitempty"`
+}
+
+type compactPool struct {
+	S string        `json:"s,omitempty"`
+	T time.Duration `json:"t,omitempty"`
+	C time.Duration `json:"c,omitempty"`
+	F int           `json:"f,omitempty"`
+	M []string      `json:"m,omitempty"`
+}
+
+type compactDNS struct {
+	U []string                   `json:"u,omitempty"`
+	R []trectacore.DNSRuleConfig `json:"r,omitempty"`
+	A time.Duration              `json:"a,omitempty"`
+	B time.Duration              `json:"b,omitempty"`
+	T time.Duration              `json:"t,omitempty"`
+	G bool                       `json:"g,omitempty"`
+}
+
+type compactOutbound struct {
+	N  string       `json:"n"`
+	T  string       `json:"t"`
+	A  string       `json:"a,omitempty"`
+	U  string       `json:"u,omitempty"`
+	P  string       `json:"p,omitempty"`
+	B  string       `json:"b,omitempty"`
+	PP string       `json:"j,omitempty"`
+	PK string       `json:"y,omitempty"`
+	L  string       `json:"l,omitempty"`
+	S  string       `json:"s,omitempty"`
+	K  bool         `json:"k,omitempty"`
+	X  bool         `json:"x,omitempty"`
+	R  string       `json:"r,omitempty"`
+	H  string       `json:"h,omitempty"`
+	M  string       `json:"m,omitempty"`
+	I  string       `json:"i,omitempty"`
+	F  string       `json:"f,omitempty"`
+	W  string       `json:"w,omitempty"`
+	Q  string       `json:"q,omitempty"`
+	V  string       `json:"v,omitempty"`
+	E  string       `json:"e,omitempty"`
+	G  []string     `json:"g,omitempty"`
+	D  []string     `json:"d,omitempty"`
+	Z  int          `json:"z,omitempty"`
+	C  []string     `json:"c,omitempty"`
+	O  *compactPool `json:"o,omitempty"`
+}
+
+type compactRoute struct {
+	O string               `json:"o"`
+	X string               `json:"x,omitempty"`
+	M trectacore.MatchRule `json:"m"`
+}
+
+type compactConfig struct {
+	V int                        `json:"v"`
+	D string                     `json:"d,omitempty"`
+	S *compactSSRF               `json:"s,omitempty"`
+	N *compactDNS                `json:"n,omitempty"`
+	O []compactOutbound          `json:"o,omitempty"`
+	R []compactRoute             `json:"r,omitempty"`
+	U []trectacore.SubjectConfig `json:"u,omitempty"`
+}
+
+var base32NoPad = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// ExportConfigURI encodes cfg's routing, non-default DNS/SSRF, and outbounds into a
+// QR-Alphanumeric-friendly TRECTA://C1/<base32(flate(json))> URI.
 func ExportConfigURI(cfg *trectacore.Config, includeSecrets bool) (string, error) {
 	if cfg == nil {
 		return "", errors.New("share: nil config")
 	}
-	obs := make([]trectacore.OutboundConfig, len(cfg.Outbounds))
-	copy(obs, cfg.Outbounds)
-	if !includeSecrets {
-		for i := range obs {
-			obs[i].Password = ""
-			obs[i].Bearer = ""
-			obs[i].PrivateKey = ""
-			obs[i].Passphrase = ""
-			obs[i].PreSharedKey = ""
+	def := trectacore.DefaultConfig()
+	cc := compactConfig{V: 2}
+	if cfg.DefaultOutbound != "" && cfg.DefaultOutbound != def.DefaultOutbound {
+		cc.D = cfg.DefaultOutbound
+	}
+	if cfg.SSRF.DenyPrivateNetworks != def.SSRF.DenyPrivateNetworks ||
+		len(cfg.SSRF.AllowCIDRs) > 0 || len(cfg.SSRF.DenyCIDRs) > 0 {
+		deny := cfg.SSRF.DenyPrivateNetworks
+		cc.S = &compactSSRF{
+			Deny:  &deny,
+			Allow: cfg.SSRF.AllowCIDRs,
+			Block: cfg.SSRF.DenyCIDRs,
 		}
 	}
-	payload := ConfigPayload{
-		Version:         1,
-		DefaultOutbound: cfg.DefaultOutbound,
-		SSRF:            cfg.SSRF,
-		DNS:             cfg.DNS,
-		Outbounds:       obs,
-		Routes:          cfg.Routes,
-		Subjects:        cfg.Subjects,
+	if len(cfg.DNS.DefaultUpstreams) > 0 || len(cfg.DNS.Rules) > 0 ||
+		cfg.DNS.MinTTL != 0 || cfg.DNS.MaxTTL != 0 || cfg.DNS.QueryTimeout != 0 || cfg.DNS.DoHUseGET {
+		cc.N = &compactDNS{
+			U: cfg.DNS.DefaultUpstreams,
+			R: cfg.DNS.Rules,
+			A: cfg.DNS.MinTTL,
+			B: cfg.DNS.MaxTTL,
+			T: cfg.DNS.QueryTimeout,
+			G: cfg.DNS.DoHUseGET,
+		}
 	}
-	rawJSON, err := json.Marshal(payload)
+	for _, ob := range cfg.Outbounds {
+		if ob.Name == "direct" && ob.Type == "direct" && ob.LocalAddr == "" {
+			continue
+		}
+		var cp *compactPool
+		if ob.Pool != nil {
+			cp = &compactPool{
+				S: ob.Pool.Strategy,
+				T: ob.Pool.StickyTTL,
+				C: ob.Pool.Cooldown,
+				F: ob.Pool.FailThreshold,
+				M: ob.Pool.Members,
+			}
+		}
+		co := compactOutbound{
+			N: ob.Name,
+			T: ob.Type,
+			A: ob.Addr,
+			U: ob.Username,
+			L: ob.LocalAddr,
+			S: ob.ServerName,
+			K: ob.TLS,
+			X: ob.InsecureSkipVerify,
+			R: ob.Transport,
+			H: ob.Path,
+			M: ob.Method,
+			I: ob.UUID,
+			F: ob.Flow,
+			W: ob.Fingerprint,
+			Q: ob.PublicKey,
+			E: ob.Endpoint,
+			G: ob.LocalIPs,
+			D: ob.DNSServers,
+			Z: ob.MTU,
+			C: ob.Chain,
+			O: cp,
+		}
+		if includeSecrets {
+			co.P = ob.Password
+			co.B = ob.Bearer
+			co.V = ob.PrivateKey
+			co.PP = ob.Passphrase
+			co.PK = ob.PreSharedKey
+		}
+		cc.O = append(cc.O, co)
+	}
+	for _, r := range cfg.Routes {
+		cc.R = append(cc.R, compactRoute{O: r.Outbound, X: r.Next, M: r.Match})
+	}
+	cc.U = cfg.Subjects
+
+	rawJSON, err := json.Marshal(cc)
 	if err != nil {
 		return "", err
 	}
-	var gz bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	var compressed bytes.Buffer
+	fw, err := flate.NewWriter(&compressed, flate.BestCompression)
 	if err != nil {
 		return "", err
 	}
-	if _, err := zw.Write(rawJSON); err != nil {
-		_ = zw.Close()
+	if _, err := fw.Write(rawJSON); err != nil {
+		_ = fw.Close()
 		return "", err
 	}
-	if err := zw.Close(); err != nil {
+	if err := fw.Close(); err != nil {
 		return "", err
 	}
-	encoded := base64.RawURLEncoding.EncodeToString(gz.Bytes())
-	return "trecta://config?v=1&data=" + encoded, nil
+	// All uppercase characters (TRECTA://C1/ + Base32) trigger QR Alphanumeric mode (~18% smaller QR).
+	return "TRECTA://C1/" + base32NoPad.EncodeToString(compressed.Bytes()), nil
 }
 
-// ImportConfigURI decodes a trecta://config?v=1&data=... URI into a Config.
+// ImportConfigURI decodes TRECTA://C1/<base32> (v2) or trecta://config?v=1&data=<b64> (v1).
 func ImportConfigURI(rawURI string) (*trectacore.Config, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURI))
 	if err != nil {
 		return nil, fmt.Errorf("share: parse config uri: %w", err)
 	}
-	if u.Scheme != "trecta" || u.Host != "config" {
-		return nil, fmt.Errorf("share: unsupported config uri scheme/host %q", rawURI)
+	if !strings.EqualFold(u.Scheme, "trecta") {
+		return nil, fmt.Errorf("share: unsupported config uri scheme %q", u.Scheme)
+	}
+
+	if strings.EqualFold(u.Host, "c1") {
+		rawData := strings.TrimPrefix(u.Path, "/")
+		if rawData == "" {
+			return nil, errors.New("share: empty c1 config payload")
+		}
+		compressed, err := base32NoPad.DecodeString(strings.ToUpper(rawData))
+		if err != nil {
+			return nil, fmt.Errorf("share: decode c1 config data: %w", err)
+		}
+		fr := flate.NewReader(bytes.NewReader(compressed))
+		defer fr.Close()
+		rawJSON, err := io.ReadAll(io.LimitReader(fr, 4*1024*1024))
+		if err != nil {
+			return nil, fmt.Errorf("share: inflate config json: %w", err)
+		}
+		var cc compactConfig
+		if err := json.Unmarshal(rawJSON, &cc); err != nil {
+			return nil, fmt.Errorf("share: unmarshal c1 config json: %w", err)
+		}
+		cfg := trectacore.DefaultConfig()
+		if cc.D != "" {
+			cfg.DefaultOutbound = cc.D
+		}
+		if cc.S != nil {
+			if cc.S.Deny != nil {
+				cfg.SSRF.DenyPrivateNetworks = *cc.S.Deny
+			}
+			cfg.SSRF.AllowCIDRs = cc.S.Allow
+			cfg.SSRF.DenyCIDRs = cc.S.Block
+		}
+		if cc.N != nil {
+			cfg.DNS = trectacore.DNSConfig{
+				DefaultUpstreams: cc.N.U,
+				Rules:            cc.N.R,
+				MinTTL:           cc.N.A,
+				MaxTTL:           cc.N.B,
+				QueryTimeout:     cc.N.T,
+				DoHUseGET:        cc.N.G,
+			}
+		}
+		for _, co := range cc.O {
+			var pool *trectacore.PoolConfig
+			if co.O != nil {
+				pool = &trectacore.PoolConfig{
+					Strategy:      co.O.S,
+					StickyTTL:     co.O.T,
+					Cooldown:      co.O.C,
+					FailThreshold: co.O.F,
+					Members:       co.O.M,
+				}
+			}
+			cfg.Outbounds = append(cfg.Outbounds, trectacore.OutboundConfig{
+				Name:               co.N,
+				Type:               co.T,
+				Addr:               co.A,
+				Username:           co.U,
+				Password:           co.P,
+				Bearer:             co.B,
+				Passphrase:         co.PP,
+				PreSharedKey:       co.PK,
+				LocalAddr:          co.L,
+				ServerName:         co.S,
+				TLS:                co.K,
+				InsecureSkipVerify: co.X,
+				Transport:          co.R,
+				Path:               co.H,
+				Method:             co.M,
+				UUID:               co.I,
+				Flow:               co.F,
+				Fingerprint:        co.W,
+				PublicKey:          co.Q,
+				PrivateKey:         co.V,
+				Endpoint:           co.E,
+				LocalIPs:           co.G,
+				DNSServers:         co.D,
+				MTU:                co.Z,
+				Chain:              co.C,
+				Pool:               pool,
+			})
+		}
+		for _, cr := range cc.R {
+			cfg.Routes = append(cfg.Routes, trectacore.RouteConfig{Outbound: cr.O, Next: cr.X, Match: cr.M})
+		}
+		cfg.Subjects = cc.U
+		return cfg, nil
+	}
+
+	if !strings.EqualFold(u.Host, "config") {
+		return nil, fmt.Errorf("share: unsupported config uri host %q", u.Host)
 	}
 	dataParam := u.Query().Get("data")
 	if dataParam == "" {

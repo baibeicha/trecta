@@ -7,11 +7,14 @@ import (
 	"github.com/baibeicha/goatui/pkg/core/buffer"
 	"github.com/baibeicha/goatui/pkg/core/cell"
 	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/layout"
 	"github.com/baibeicha/goatui/pkg/style"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/goatui/pkg/window"
 	"github.com/baibeicha/trecta/internal/share"
 )
+
+const defaultShareLeftPct = 36
 
 type shareMsg struct {
 	bundle share.Bundle
@@ -29,16 +32,28 @@ type shareScreen struct {
 	loadErr     string
 	statusNote  string
 
-	selected    int
+	selected     int
+	focusedPanel int // 0: targets list, 1: QR preview
+	leftPct      int
+	zoomQR       bool
+	panes        paneLayout
+
 	leftArea    buffer.Rect
+	rightArea   buffer.Rect
+	rightDblClk doubleClickTracker
 	rowStartY   int
 	visibleRows int
-	scroll      int
+	listScroll  int
+
+	qrScrollX int
+	qrScrollY int
 }
 
 func newShareScreen(fetchBundle func(host string) (share.Bundle, error)) *shareScreen {
 	return &shareScreen{
 		fetchBundle: fetchBundle,
+		leftPct:     defaultShareLeftPct,
+		rightDblClk: newDoubleClickTracker(),
 	}
 }
 
@@ -75,6 +90,12 @@ func (s *shareScreen) visibleItems() []share.LinkItem {
 			URI:   s.bundle.PACURL,
 		})
 	}
+	for _, it := range s.bundle.Links {
+		if it.Scope == "outbound" && !s.includeObs {
+			continue
+		}
+		out = append(out, it)
+	}
 	if s.bundle.ConfigURI != "" {
 		out = append(out, share.LinkItem{
 			Name:  "Full Config (Routes/Outbounds/DNS)",
@@ -83,13 +104,15 @@ func (s *shareScreen) visibleItems() []share.LinkItem {
 			URI:   s.bundle.ConfigURI,
 		})
 	}
-	for _, it := range s.bundle.Links {
-		if it.Scope == "outbound" && !s.includeObs {
-			continue
-		}
-		out = append(out, it)
-	}
 	return out
+}
+
+func (s *shareScreen) resetLayout() {
+	s.leftPct = defaultShareLeftPct
+	s.zoomQR = false
+	s.qrScrollX = 0
+	s.qrScrollY = 0
+	s.statusNote = "Layout reset"
 }
 
 func (s *shareScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
@@ -105,7 +128,6 @@ func (s *shareScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		return s, nil
 
 	case routesMsg:
-		// Routes/listeners may have changed; refresh bundle lazily.
 		s.reload()
 		return s, nil
 
@@ -115,25 +137,81 @@ func (s *shareScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 		items := s.visibleItems()
 		switch msg.Key.Type {
+		case input.KeyEsc:
+			if s.zoomQR {
+				s.zoomQR = false
+				s.statusNote = "Exited QR zoom"
+			}
+		case input.KeyEnter:
+			s.zoomQR = !s.zoomQR
+		case input.KeyTab:
+			s.focusedPanel = (s.focusedPanel + 1) % 2
 		case input.KeyUp:
-			s.moveSel(-1, len(items))
+			if msg.Key.HasShift() || s.focusedPanel == 1 {
+				s.qrScrollY = max(0, s.qrScrollY-1)
+			} else {
+				s.moveSel(-1, len(items))
+			}
 		case input.KeyDown:
-			s.moveSel(1, len(items))
+			if msg.Key.HasShift() || s.focusedPanel == 1 {
+				s.qrScrollY++
+			} else {
+				s.moveSel(1, len(items))
+			}
+		case input.KeyLeft:
+			if msg.Key.HasShift() || s.focusedPanel == 1 {
+				s.qrScrollX = max(0, s.qrScrollX-2)
+			} else {
+				s.moveSel(-1, len(items))
+			}
+		case input.KeyRight:
+			if msg.Key.HasShift() || s.focusedPanel == 1 {
+				s.qrScrollX += 2
+			} else {
+				s.moveSel(1, len(items))
+			}
+		case input.KeyPgUp:
+			s.qrScrollY = max(0, s.qrScrollY-5)
+		case input.KeyPgDown:
+			s.qrScrollY += 5
+		case input.KeyHome:
+			s.qrScrollX = 0
+			s.qrScrollY = 0
 		case input.KeyRune:
 			switch msg.Key.Rune {
 			case 'k', 'K':
-				s.moveSel(-1, len(items))
+				if s.focusedPanel == 1 {
+					s.qrScrollY = max(0, s.qrScrollY-1)
+				} else {
+					s.moveSel(-1, len(items))
+				}
 			case 'j', 'J':
-				s.moveSel(1, len(items))
+				if s.focusedPanel == 1 {
+					s.qrScrollY++
+				} else {
+					s.moveSel(1, len(items))
+				}
+			case 'z', 'Z':
+				s.zoomQR = !s.zoomQR
+			case '[', '{':
+				s.zoomQR = false
+				s.leftPct = clampInt(s.leftPct-4, 20, 75)
+			case ']', '}':
+				s.zoomQR = false
+				s.leftPct = clampInt(s.leftPct+4, 20, 75)
+			case '0':
+				s.resetLayout()
 			case 'o', 'O':
 				s.includeObs = !s.includeObs
 				if s.selected >= len(s.visibleItems()) {
 					s.selected = max(0, len(s.visibleItems())-1)
 				}
+				s.qrScrollX = 0
+				s.qrScrollY = 0
 				if s.includeObs {
-					s.statusNote = "Showing listener + outbound URIs"
+					s.statusNote = "Showing listeners + outbounds"
 				} else {
-					s.statusNote = "Showing listener + PAC + Config URIs"
+					s.statusNote = "Showing listeners + PAC + Config"
 				}
 			case 'r', 'R':
 				s.reload()
@@ -144,7 +222,7 @@ func (s *shareScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 					if err := copyToClipboard(it.URI); err != nil {
 						s.statusNote = "URI: " + it.URI
 					} else {
-						s.statusNote = "Copied " + it.Name + " URI"
+						s.statusNote = "Copied " + it.Name
 					}
 				}
 			case 'p', 'P':
@@ -161,23 +239,57 @@ func (s *shareScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 
 	case tea.MouseMsg:
+		if !s.zoomQR && s.panes.handleMouse(msg, func(d paneDivider, x, _ int) {
+			if d.id == "share_split" && d.container.Width > 0 {
+				s.leftPct = clampInt((x-d.container.X)*100/d.container.Width, 20, 75)
+			}
+		}) {
+			return s, nil
+		}
+
 		if msg.Action == input.MousePress && msg.Button == input.MouseLeft {
-			if msg.X >= s.leftArea.X && msg.X < s.leftArea.Right() &&
-				msg.Y >= s.rowStartY && msg.Y < s.rowStartY+s.visibleRows {
-				idx := s.scroll + (msg.Y - s.rowStartY)
-				items := s.visibleItems()
-				if idx >= 0 && idx < len(items) {
-					s.selected = idx
-					s.statusNote = ""
+			if !s.zoomQR && rectContains(s.leftArea, msg.X, msg.Y) {
+				s.focusedPanel = 0
+				if msg.Y >= s.rowStartY && msg.Y < s.rowStartY+s.visibleRows {
+					idx := s.listScroll + (msg.Y - s.rowStartY)
+					items := s.visibleItems()
+					if idx >= 0 && idx < len(items) {
+						if idx != s.selected {
+							s.selected = idx
+							s.qrScrollX = 0
+							s.qrScrollY = 0
+						}
+						s.statusNote = ""
+					}
 				}
+				return s, nil
+			}
+			if rectContains(s.rightArea, msg.X, msg.Y) {
+				s.focusedPanel = 1
+				if s.rightDblClk.click(1) {
+					s.zoomQR = !s.zoomQR
+				}
+				return s, nil
 			}
 		} else if msg.Button == input.MouseWheelUp {
-			s.moveSel(-1, len(s.visibleItems()))
+			if s.zoomQR || rectContains(s.rightArea, msg.X, msg.Y) {
+				s.qrScrollY = max(0, s.qrScrollY-2)
+			} else {
+				s.moveSel(-1, len(s.visibleItems()))
+			}
 		} else if msg.Button == input.MouseWheelDown {
-			s.moveSel(1, len(s.visibleItems()))
+			if s.zoomQR || rectContains(s.rightArea, msg.X, msg.Y) {
+				s.qrScrollY += 2
+			} else {
+				s.moveSel(1, len(s.visibleItems()))
+			}
 		}
 	}
 	return s, nil
+}
+
+func rectContains(r buffer.Rect, x, y int) bool {
+	return x >= r.X && x < r.Right() && y >= r.Y && y < r.Bottom()
 }
 
 func (s *shareScreen) moveSel(delta, n int) {
@@ -185,7 +297,12 @@ func (s *shareScreen) moveSel(delta, n int) {
 		s.selected = 0
 		return
 	}
-	s.selected = (s.selected + delta + n) % n
+	next := (s.selected + delta + n) % n
+	if next != s.selected {
+		s.selected = next
+		s.qrScrollX = 0
+		s.qrScrollY = 0
+	}
 	s.statusNote = ""
 }
 
@@ -195,6 +312,8 @@ func (s *shareScreen) openHostModal() window.Modal {
 	}
 	return newFormModal(" Share Target Host ", fields, func(vals map[string]formField) error {
 		s.customHost = strings.TrimSpace(vals["host"].value)
+		s.qrScrollX = 0
+		s.qrScrollY = 0
 		s.reload()
 		if s.customHost == "" {
 			s.statusNote = "Host reset to auto-detect"
@@ -214,118 +333,203 @@ func (s *shareScreen) View(f *tea.Frame) {
 		s.reload()
 	}
 
-	contentH := max(1, area.Height-1)
-	leftW := clampInt(area.Width*42/100, 30, max(30, area.Width-24))
-	rightW := max(10, area.Width-leftW)
+	if s.leftPct < 20 || s.leftPct > 75 {
+		s.leftPct = defaultShareLeftPct
+	}
 
-	leftRect := buffer.NewRect(area.X, area.Y, leftW, contentH)
-	rightRect := buffer.NewRect(area.X+leftW, area.Y, rightW, contentH)
-	s.leftArea = leftRect
+	rows := layout.SplitVertical(area, layout.Flex(1), layout.Fixed(1))
+	mainArea := rows[0]
+	footerRect := rows[1]
 
-	// Left Pane: Summary + Selectable Links
-	lBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(cell.ColorHex("#00FFAA"))
-	lBox.Draw(f.Buffer, leftRect, "")
-	drawBorderTitle(f.Buffer, leftRect, " Share Targets ", cell.ColorHex("#00FFAA"), cell.Color{})
-	lInner := leftRect.Inset(1, 1)
-
+	s.panes.resetDividers()
 	items := s.visibleItems()
-	if !lInner.IsEmpty() {
-		y := lInner.Y
-		w := max(1, lInner.Width-1)
-		hostLabel := s.bundle.Host
-		if hostLabel == "" {
-			hostLabel = "-"
-		}
-		drawClippedLine(f.Buffer, lInner.X+1, y, w, fmt.Sprintf("Host: %s  |  Proxy: %s", hostLabel, emptyDash(s.bundle.ProxyAddr)), cell.ColorHex("#00D2FF"), cell.Color{}, cell.AttrBold)
-		y++
-		if s.bundle.PACURL != "" && y < lInner.Bottom() {
-			drawClippedLine(f.Buffer, lInner.X+1, y, w, "PAC:  "+s.bundle.PACURL, cell.ColorHex("#D0D0E0"), cell.Color{}, 0)
-			y++
-		}
-		if s.bundle.LoopbackOnly && y < lInner.Bottom() {
-			drawClippedLine(f.Buffer, lInner.X+1, y, w, "Note: Loopback only (bind 0.0.0.0 or press H)", cell.ColorHex("#FFB86C"), cell.Color{}, 0)
-			y++
-		}
-		if s.loadErr != "" && y < lInner.Bottom() {
-			drawClippedLine(f.Buffer, lInner.X+1, y, w, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.Color{}, 0)
-			y++
-		}
-		y++ // blank separator
 
-		s.rowStartY = y
-		s.visibleRows = max(0, lInner.Bottom()-y)
-		if s.selected < s.scroll {
-			s.scroll = s.selected
-		}
-		if s.visibleRows > 0 && s.selected >= s.scroll+s.visibleRows {
-			s.scroll = s.selected - s.visibleRows + 1
-		}
+	var rightRect buffer.Rect
+	var div paneDivider
+	hasDiv := false
 
-		for row := 0; row < s.visibleRows; row++ {
-			idx := s.scroll + row
-			if idx >= len(items) {
-				break
+	if s.zoomQR {
+		s.leftArea = buffer.Rect{}
+		rightRect = mainArea
+	} else {
+		cols := layout.SplitHorizontal(mainArea, layout.Percent(s.leftPct), layout.Flex(1))
+		leftRect := cols[0]
+		rightRect = cols[1]
+		s.leftArea = leftRect
+		div = paneDivider{
+			id:          "share_split",
+			orientation: dividerVertical,
+			rect:        buffer.NewRect(cols[1].X, cols[0].Y, 1, cols[0].Height),
+			container:   mainArea,
+		}
+		s.panes.addDivider(div)
+		hasDiv = true
+
+		lColor := cell.ColorHex("#4A4B68")
+		if s.focusedPanel == 0 {
+			lColor = cell.ColorHex("#00FFAA")
+		}
+		lBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(lColor)
+		lBox.Draw(f.Buffer, leftRect, "")
+		drawBorderTitle(f.Buffer, leftRect, fmt.Sprintf(" Share Targets (%d%%) ", s.leftPct), lColor)
+		lInner := leftRect.Inset(1, 1)
+
+		if !lInner.IsEmpty() {
+			y := lInner.Y
+			w := max(1, lInner.Width-2)
+			x := lInner.X + 1
+			hostLabel := emptyDash(s.bundle.Host)
+			drawClippedLine(f.Buffer, x, y, w, fmt.Sprintf("Host: %s  |  Proxy: %s", hostLabel, emptyDash(s.bundle.ProxyAddr)), cell.ColorHex("#00D2FF"), cell.DefaultColor(), cell.AttrBold)
+			y++
+			if s.bundle.PACURL != "" && y < lInner.Bottom() {
+				drawClippedLine(f.Buffer, x, y, w, "PAC:  "+s.bundle.PACURL, cell.ColorHex("#00FFAA"), cell.DefaultColor(), 0)
+				y++
 			}
-			it := items[idx]
-			prefix := "  "
-			fg := cell.ColorHex("#D0D0E0")
-			bg := cell.Color{}
-			attr := cell.AttrBold
-			if idx != s.selected {
-				attr = 0
-			} else {
-				prefix = "> "
-				fg = cell.ColorHex("#00FFAA")
-				bg = cell.Color256(236)
+			if s.bundle.LoopbackOnly && y < lInner.Bottom() {
+				drawClippedLine(f.Buffer, x, y, w, "Loopback bind (set 0.0.0.0 or press H)", cell.ColorHex("#FFB86C"), cell.DefaultColor(), 0)
+				y++
 			}
-			line := fmt.Sprintf("%s[%s] %s", prefix, it.Kind, it.Name)
-			drawClippedLine(f.Buffer, lInner.X, y+row, lInner.Width, line, fg, bg, attr)
+			if s.loadErr != "" && y < lInner.Bottom() {
+				drawClippedLine(f.Buffer, x, y, w, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
+				y++
+			}
+			if y < lInner.Bottom() {
+				y++
+			}
+
+			s.rowStartY = y
+			s.visibleRows = max(0, lInner.Bottom()-y)
+			if s.selected < s.listScroll {
+				s.listScroll = s.selected
+			}
+			if s.visibleRows > 0 && s.selected >= s.listScroll+s.visibleRows {
+				s.listScroll = s.selected - s.visibleRows + 1
+			}
+
+			for row := 0; row < s.visibleRows; row++ {
+				idx := s.listScroll + row
+				if idx >= len(items) {
+					break
+				}
+				it := items[idx]
+				prefix := "  "
+				fg := cell.ColorHex("#D0D0E0")
+				bg := cell.DefaultColor()
+				attr := cell.AttrNone
+				if idx == s.selected {
+					prefix = "> "
+					fg = cell.ColorHex("#00FFAA")
+					bg = cell.Color256(236)
+					attr = cell.AttrBold
+				}
+				line := fmt.Sprintf("%s[%s] %s", prefix, it.Kind, it.Name)
+				drawClippedLine(f.Buffer, lInner.X, y+row, lInner.Width, line, fg, bg, attr)
+			}
 		}
 	}
 
-	// Right Pane: QR Code & URI Details
-	rBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(cell.ColorHex("#00D2FF"))
+	s.rightArea = rightRect
+	rColor := cell.ColorHex("#00D2FF")
+	if s.focusedPanel == 1 || s.zoomQR {
+		rColor = cell.ColorHex("#7D56F4")
+	}
+	rBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(rColor)
 	rBox.Draw(f.Buffer, rightRect, "")
-	drawBorderTitle(f.Buffer, rightRect, " QR Code & Details ", cell.ColorHex("#00D2FF"), cell.Color{})
 	rInner := rightRect.Inset(1, 1)
 
+	qrTitle := " QR Code & Details "
 	if !rInner.IsEmpty() {
 		x := rInner.X + 1
 		w := max(1, rInner.Width-2)
 		y := rInner.Y
 		if len(items) == 0 || s.selected < 0 || s.selected >= len(items) {
-			drawClippedLine(f.Buffer, x, y, w, "No shareable endpoints available.", cell.ColorHex("#A0A0B0"), cell.Color{}, 0)
+			drawClippedLine(f.Buffer, x, y, w, "No shareable endpoints available.", cell.ColorHex("#A0A0B0"), cell.DefaultColor(), 0)
 		} else {
 			it := items[s.selected]
-			drawClippedLine(f.Buffer, x, y, w, fmt.Sprintf("[%s] %s (%d chars)", it.Kind, it.Name, len(it.URI)), cell.ColorHex("#FFB86C"), cell.Color{}, cell.AttrBold)
+			header := fmt.Sprintf("[%d/%d] [%s] %s (%d chars)", s.selected+1, len(items), it.Kind, it.Name, len(it.URI))
+			drawClippedLine(f.Buffer, x, y, w, header, cell.ColorHex("#FFB86C"), cell.DefaultColor(), cell.AttrBold)
 			y++
-			drawClippedLine(f.Buffer, x, y, w, it.URI, cell.ColorHex("#F0F0F5"), cell.Color{}, 0)
-			y += 2
+			if !s.zoomQR && y < rInner.Bottom() {
+				drawClippedLine(f.Buffer, x, y, w, it.URI, cell.ColorHex("#F0F0F5"), cell.DefaultColor(), 0)
+				y++
+			}
+			if y < rInner.Bottom() {
+				y++
+			}
 
 			qrArt, err := share.RenderQRUnicode(it.URI)
 			if err != nil {
-				drawClippedLine(f.Buffer, x, y, w, "QR unavailable: "+err.Error(), cell.ColorHex("#FF5555"), cell.Color{}, 0)
+				if y < rInner.Bottom() {
+					drawClippedLine(f.Buffer, x, y, w, "QR unavailable: "+err.Error(), cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
+				}
 			} else {
-				for _, ln := range strings.Split(strings.TrimRight(qrArt, "\n"), "\n") {
-					if y >= rInner.Bottom() {
+				qrLines := strings.Split(strings.TrimRight(qrArt, "\n"), "\n")
+				qrH := len(qrLines)
+				qrW := 0
+				if qrH > 0 {
+					qrW = len([]rune(qrLines[0]))
+				}
+				availH := max(0, rInner.Bottom()-y)
+				maxScrollY := max(0, qrH-availH)
+				maxScrollX := max(0, qrW-w)
+				s.qrScrollY = clampInt(s.qrScrollY, 0, maxScrollY)
+				s.qrScrollX = clampInt(s.qrScrollX, 0, maxScrollX)
+
+				xOffset := 0
+				if qrW < w {
+					xOffset = (w - qrW) / 2
+				}
+
+				// Render QR rows cleanly WITHOUT "..." truncation!
+				for row := 0; row < availH; row++ {
+					srcY := s.qrScrollY + row
+					if srcY >= qrH {
 						break
 					}
-					drawClippedLine(f.Buffer, x, y, w, ln, cell.ColorHex("#FFFFFF"), cell.Color{}, 0)
-					y++
+					seg := sliceRunesRaw(qrLines[srcY], s.qrScrollX, w)
+					f.Buffer.SetString(x+xOffset, y+row, seg, cell.ColorHex("#FFFFFF"), cell.DefaultColor(), cell.AttrNone)
+				}
+
+				if qrH <= availH && qrW <= w {
+					qrTitle = fmt.Sprintf(" QR Code (%dx%d | Ready to scan) ", qrW, qrH)
+				} else {
+					qrTitle = fmt.Sprintf(" QR (%dx%d > %dx%d | Z:Zoom | PgUp/Dn/Wheel:Scroll) ", qrW, qrH, w, availH)
 				}
 			}
 		}
 	}
+	drawBorderTitle(f.Buffer, rightRect, qrTitle, rColor)
 
-	// Footer
-	footerY := area.Y + contentH
+	if hasDiv && s.panes.isDragging("share_split") {
+		drawDividerHighlight(f.Buffer, div)
+	}
+
 	obLabel := "O:Outbounds(off)"
 	if s.includeObs {
 		obLabel = "O:Outbounds(on)"
 	}
-	footer := fmt.Sprintf("Up/Down:Select | H:Host | %s | C:Copy URI | P:Copy PAC | R:Refresh | /:Omni", obLabel)
-	if s.statusNote != "" {
-		footer = s.statusNote + "  |  " + footer
+	zoomLabel := "Z:Zoom"
+	if s.zoomQR {
+		zoomLabel = "Z:Unzoom"
 	}
-	drawClippedLine(f.Buffer, area.X, footerY, area.Width, footer, cell.ColorHex("#8892B0"), cell.Color256(235), 0)
+	footer := fmt.Sprintf("Up/Dn:Item | [/]:Resize | %s | %s | H:Host | C:Copy | P:PAC | 0:Reset | /:Omni", obLabel, zoomLabel)
+	if s.statusNote != "" {
+		footer = s.statusNote + " | " + footer
+	}
+	drawFooterBar(f.Buffer, footerRect, footer)
+}
+
+func sliceRunesRaw(s string, offset, maxW int) string {
+	if maxW <= 0 || s == "" {
+		return ""
+	}
+	rs := []rune(s)
+	if offset >= len(rs) {
+		return ""
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	end := min(len(rs), offset+maxW)
+	return string(rs[offset:end])
 }

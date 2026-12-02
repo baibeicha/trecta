@@ -143,7 +143,7 @@ func (m *shareModal) View(f *tea.Frame) {
 				if y >= maxY {
 					break
 				}
-				drawClippedLine(f.Buffer, x, y, w, line, cell.ColorHex("#FFFFFF"), cell.Color256(235), 0)
+				f.Buffer.SetString(x, y, sliceRunesRaw(line, 0, w), cell.ColorHex("#FFFFFF"), cell.Color256(235), 0)
 				y++
 			}
 		}

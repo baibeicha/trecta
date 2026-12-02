@@ -41,8 +41,9 @@ type DataSource interface {
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
 // bridges pipeline.TrafficEvent messages from *events.Bus via fgui.Bridge.
 type DirectSource struct {
-	daemon *daemon.Daemon
-	bus    *events.Bus
+	daemon      *daemon.Daemon
+	bus         *events.Bus
+	adminAddrFn func() string
 
 	mu     sync.Mutex
 	sub    *events.Subscription
@@ -51,8 +52,12 @@ type DirectSource struct {
 }
 
 // NewDirectSource constructs an in-process DataSource.
-func NewDirectSource(d *daemon.Daemon, bus *events.Bus) *DirectSource {
-	return &DirectSource{daemon: d, bus: bus}
+func NewDirectSource(d *daemon.Daemon, bus *events.Bus, adminAddrFn ...func() string) *DirectSource {
+	var fn func() string
+	if len(adminAddrFn) > 0 {
+		fn = adminAddrFn[0]
+	}
+	return &DirectSource{daemon: d, bus: bus, adminAddrFn: fn}
 }
 
 func (s *DirectSource) Label() string { return "in-process" }
@@ -200,7 +205,14 @@ func (s *DirectSource) Share(_ context.Context, host string) (share.Bundle, erro
 	if s.daemon == nil {
 		return share.Bundle{}, fmt.Errorf("no active daemon")
 	}
-	return share.BuildBundle(s.daemon.Config(), "", host), nil
+	adminAddr := ""
+	if s.adminAddrFn != nil {
+		adminAddr = strings.TrimSpace(s.adminAddrFn())
+	}
+	if adminAddr == "" {
+		adminAddr = "127.0.0.1:9091"
+	}
+	return share.BuildBundle(s.daemon.Config(), adminAddr, host), nil
 }
 
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
