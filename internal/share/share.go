@@ -3,11 +3,17 @@
 package share
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/baibeicha/trectacore"
 	qrcode "github.com/skip2/go-qrcode"
@@ -21,12 +27,13 @@ type LinkItem struct {
 	URI   string `json:"uri"`
 }
 
-// Bundle aggregates PAC script, PAC URL, and shareable links.
+// Bundle aggregates PAC script, PAC URL, full config URI, and shareable links.
 type Bundle struct {
 	Host         string     `json:"host"`
 	ProxyAddr    string     `json:"proxy_addr"`
 	PACURL       string     `json:"pac_url,omitempty"`
 	PACScript    string     `json:"pac_script"`
+	ConfigURI    string     `json:"config_uri,omitempty"`
 	LoopbackOnly bool       `json:"loopback_only,omitempty"`
 	Links        []LinkItem `json:"links"`
 }
@@ -61,11 +68,14 @@ func BuildBundle(cfg *trectacore.Config, adminAddr, host string) Bundle {
 		}
 	}
 
+	cfgURI, _ := ExportConfigURI(cfg, false)
+
 	return Bundle{
 		Host:         proxyHost,
 		ProxyAddr:    proxyAddr,
 		PACURL:       pacURL,
 		PACScript:    GeneratePAC(proxyAddr, cfg),
+		ConfigURI:    cfgURI,
 		LoopbackOnly: loopbackOnly,
 		Links:        exportLinksWithMode(cfg, explicitHost, resolvedHost),
 	}
@@ -335,7 +345,7 @@ func RenderQRUnicode(data string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	qr.DisableBorder = false
+	qr.DisableBorder = true
 	bm := qr.Bitmap()
 	if len(bm) == 0 {
 		return "", nil
@@ -368,6 +378,213 @@ func RenderQRUnicode(data string) (string, error) {
 		b.WriteByte('\n')
 	}
 	return b.String(), nil
+}
+
+// RenderQRGrid formats items into a side-by-side multi-column table of QR codes.
+func RenderQRGrid(items []LinkItem, cols int) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if cols <= 0 {
+		cols = 2
+	}
+	if cols > len(items) {
+		cols = len(items)
+	}
+
+	type cell struct {
+		header string
+		uri    string
+		lines  []string
+		width  int
+	}
+	cells := make([]cell, 0, len(items))
+	for _, it := range items {
+		hdr := fmt.Sprintf("[%s] %s", it.Kind, it.Name)
+		art, err := RenderQRUnicode(it.URI)
+		var lines []string
+		if err != nil {
+			lines = []string{"(qr error: " + err.Error() + ")"}
+		} else {
+			lines = strings.Split(strings.TrimRight(art, "\n"), "\n")
+		}
+		w := max(utf8.RuneCountInString(hdr), utf8.RuneCountInString(it.URI))
+		for _, ln := range lines {
+			if rw := utf8.RuneCountInString(ln); rw > w {
+				w = rw
+			}
+		}
+		if w > 54 {
+			w = 54
+		}
+		cells = append(cells, cell{header: hdr, uri: it.URI, lines: lines, width: w})
+	}
+
+	var out strings.Builder
+	for start := 0; start < len(cells); start += cols {
+		end := start + cols
+		if end > len(cells) {
+			end = len(cells)
+		}
+		row := cells[start:end]
+
+		colW := make([]int, len(row))
+		maxQR := 0
+		for i, c := range row {
+			colW[i] = c.width + 2
+			if len(c.lines) > maxQR {
+				maxQR = len(c.lines)
+			}
+		}
+
+		// Header row
+		for i, c := range row {
+			out.WriteString(padRightRunes(c.header, colW[i]))
+		}
+		out.WriteByte('\n')
+		// URI row
+		for i, c := range row {
+			out.WriteString(padRightRunes(truncateRunes(c.uri, colW[i]-1), colW[i]))
+		}
+		out.WriteByte('\n')
+		// QR rows
+		for r := 0; r < maxQR; r++ {
+			for i, c := range row {
+				ln := ""
+				if r < len(c.lines) {
+					ln = c.lines[r]
+				}
+				out.WriteString(padRightRunes(ln, colW[i]))
+			}
+			out.WriteByte('\n')
+		}
+		if end < len(cells) {
+			out.WriteByte('\n')
+		}
+	}
+	return out.String()
+}
+
+func padRightRunes(s string, width int) string {
+	n := utf8.RuneCountInString(s)
+	if n >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-n)
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 || utf8.RuneCountInString(s) <= maxLen {
+		return s
+	}
+	r := []rune(s)
+	if maxLen <= 3 {
+		return string(r[:maxLen])
+	}
+	return string(r[:maxLen-3]) + "..."
+}
+
+// ConfigPayload is the portable routing/proxy configuration embedded in trecta://config URIs.
+type ConfigPayload struct {
+	Version         int                         `json:"v"`
+	DefaultOutbound string                      `json:"default_outbound,omitempty"`
+	SSRF            trectacore.SSRFConfig       `json:"ssrf,omitempty"`
+	DNS             trectacore.DNSConfig        `json:"dns,omitempty"`
+	Outbounds       []trectacore.OutboundConfig `json:"outbounds,omitempty"`
+	Routes          []trectacore.RouteConfig    `json:"routes,omitempty"`
+	Subjects        []trectacore.SubjectConfig  `json:"subjects,omitempty"`
+}
+
+// ExportConfigURI encodes cfg's routing, DNS, SSRF, and outbounds into a compact
+// gzip+base64url trecta://config?v=1&data=... URI suitable for QR codes or sharing.
+func ExportConfigURI(cfg *trectacore.Config, includeSecrets bool) (string, error) {
+	if cfg == nil {
+		return "", errors.New("share: nil config")
+	}
+	obs := make([]trectacore.OutboundConfig, len(cfg.Outbounds))
+	copy(obs, cfg.Outbounds)
+	if !includeSecrets {
+		for i := range obs {
+			obs[i].Password = ""
+			obs[i].Bearer = ""
+			obs[i].PrivateKey = ""
+			obs[i].Passphrase = ""
+			obs[i].PreSharedKey = ""
+		}
+	}
+	payload := ConfigPayload{
+		Version:         1,
+		DefaultOutbound: cfg.DefaultOutbound,
+		SSRF:            cfg.SSRF,
+		DNS:             cfg.DNS,
+		Outbounds:       obs,
+		Routes:          cfg.Routes,
+		Subjects:        cfg.Subjects,
+	}
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	var gz bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	if err != nil {
+		return "", err
+	}
+	if _, err := zw.Write(rawJSON); err != nil {
+		_ = zw.Close()
+		return "", err
+	}
+	if err := zw.Close(); err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(gz.Bytes())
+	return "trecta://config?v=1&data=" + encoded, nil
+}
+
+// ImportConfigURI decodes a trecta://config?v=1&data=... URI into a Config.
+func ImportConfigURI(rawURI string) (*trectacore.Config, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURI))
+	if err != nil {
+		return nil, fmt.Errorf("share: parse config uri: %w", err)
+	}
+	if u.Scheme != "trecta" || u.Host != "config" {
+		return nil, fmt.Errorf("share: unsupported config uri scheme/host %q", rawURI)
+	}
+	dataParam := u.Query().Get("data")
+	if dataParam == "" {
+		return nil, errors.New("share: missing data parameter in config uri")
+	}
+	compressed, err := base64.RawURLEncoding.DecodeString(dataParam)
+	if err != nil {
+		return nil, fmt.Errorf("share: decode config data: %w", err)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, fmt.Errorf("share: gunzip config data: %w", err)
+	}
+	defer zr.Close()
+	rawJSON, err := io.ReadAll(io.LimitReader(zr, 4*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("share: read config json: %w", err)
+	}
+	var payload ConfigPayload
+	if err := json.Unmarshal(rawJSON, &payload); err != nil {
+		return nil, fmt.Errorf("share: unmarshal config json: %w", err)
+	}
+	cfg := trectacore.DefaultConfig()
+	if payload.DefaultOutbound != "" {
+		cfg.DefaultOutbound = payload.DefaultOutbound
+	}
+	cfg.SSRF = payload.SSRF
+	if len(payload.DNS.DefaultUpstreams) > 0 || len(payload.DNS.Rules) > 0 {
+		cfg.DNS = payload.DNS
+	}
+	if len(payload.Outbounds) > 0 {
+		cfg.Outbounds = payload.Outbounds
+	}
+	cfg.Routes = payload.Routes
+	cfg.Subjects = payload.Subjects
+	return cfg, nil
 }
 
 func primaryListenerForHost(cfg *trectacore.Config, host string) string {

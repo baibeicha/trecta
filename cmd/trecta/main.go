@@ -475,11 +475,25 @@ func runShare(args []string) error {
 	envPath := fs.String("env", "", "path to .env file (auto-discovers .env if omitted)")
 	host := fs.String("host", "", "LAN/public host IP or hostname for shared links and PAC")
 	pacOnly := fs.Bool("pac", false, "print generated proxy.pac script only")
-	qr := fs.Bool("qr", false, "render Unicode QR codes for shared links")
+	qr := fs.Bool("qr", false, "render Unicode QR codes in a side-by-side table")
+	cols := fs.Int("cols", 2, "number of columns for --qr table")
 	includeOutbounds := fs.Bool("outbounds", false, "also include upstream outbound URIs")
+	fullConfig := fs.Bool("config-qr", false, "include portable full routing/outbounds config URI (trecta://config)")
+	includeSecrets := fs.Bool("secrets", false, "include passwords/keys when exporting --config-qr")
+	importURI := fs.String("import", "", "decode a trecta://config URI and print the imported JSON config")
 	jsonOut := fs.Bool("json", false, "output share bundle as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	if strings.TrimSpace(*importURI) != "" {
+		imported, err := share.ImportConfigURI(*importURI)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(imported)
 	}
 
 	resolved, hasConfig := config.ResolvePath(*cfgPath)
@@ -502,6 +516,11 @@ func runShare(args []string) error {
 		adminAddr = "127.0.0.1:9091"
 	}
 	bundle := share.BuildBundle(cfg, adminAddr, *host)
+	if *includeSecrets {
+		if secURI, err := share.ExportConfigURI(cfg, true); err == nil {
+			bundle.ConfigURI = secURI
+		}
+	}
 	if *pacOnly {
 		fmt.Print(bundle.PACScript)
 		return nil
@@ -522,27 +541,35 @@ func runShare(args []string) error {
 	}
 	fmt.Println()
 
-	shown := 0
+	var display []share.LinkItem
 	for _, item := range bundle.Links {
 		if item.Scope == "outbound" && !*includeOutbounds {
 			continue
 		}
-		shown++
-		fmt.Printf("[%s] %s\n  %s\n", item.Kind, item.Name, item.URI)
-		if *qr {
-			art, err := share.RenderQRUnicode(item.URI)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  (qr error: %v)\n", err)
-			} else {
-				fmt.Println(art)
-			}
+		display = append(display, item)
+	}
+	if *fullConfig && bundle.ConfigURI != "" {
+		display = append(display, share.LinkItem{
+			Name:  "Full Config",
+			Kind:  "config",
+			Scope: "config",
+			URI:   bundle.ConfigURI,
+		})
+	}
+
+	if len(display) == 0 {
+		fmt.Println("No shareable proxy listeners configured.")
+		return nil
+	}
+	if *qr {
+		fmt.Print(share.RenderQRGrid(display, *cols))
+	} else {
+		for _, item := range display {
+			fmt.Printf("[%s] %s\n  %s\n", item.Kind, item.Name, item.URI)
 		}
 	}
-	if shown == 0 {
-		fmt.Println("No shareable proxy listeners configured.")
-	}
-	if !*includeOutbounds {
-		fmt.Println("\nTip: pass --outbounds to export upstream outbound URIs, or --qr for terminal QR codes.")
+	if !*includeOutbounds || !*fullConfig {
+		fmt.Println("\nTip: pass --qr (table), --cols N, --outbounds, or --config-qr (--secrets) for full config QR.")
 	}
 	return nil
 }

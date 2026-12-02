@@ -5,23 +5,25 @@ import (
 	"sync"
 	"time"
 
+	"github.com/baibeicha/flecta/events"
 	fgui "github.com/baibeicha/flecta/goatui"
 	"github.com/baibeicha/goatui"
 	"github.com/baibeicha/goatui/pkg/driver/input"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/goatui/pkg/window"
 	"github.com/baibeicha/trecta/internal/daemon"
-	"github.com/baibeicha/flecta/events"
+	"github.com/baibeicha/trecta/internal/share"
 )
 
 const (
 	TabTraffic  = "traffic"
 	TabRoutes   = "routes"
 	TabSettings = "settings"
+	TabShare    = "share"
 )
 
 // Dashboard implements fgui.TabProvider and coordinates trecta's Traffic,
-// Routes & Pools, Settings, and Omnibar screens inside a flecta/goatui Host.
+// Routes & Pools, Settings, Share, and Omnibar screens inside a flecta/goatui Host.
 type Dashboard struct {
 	source DataSource
 	sender fgui.Sender
@@ -29,6 +31,7 @@ type Dashboard struct {
 	traffic  *trafficScreen
 	routes   *routesScreen
 	settings *settingsScreen
+	share    *shareScreen
 
 	mu  sync.Mutex
 	app *goatui.App
@@ -137,6 +140,14 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 			return err
 		},
 	)
+	d.share = newShareScreen(func(host string) (share.Bundle, error) {
+		if d.source == nil {
+			return share.Bundle{}, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return d.source.Share(ctx, host)
+	})
 	return d
 }
 
@@ -183,6 +194,7 @@ func (d *Dashboard) RegisterTabs(app *goatui.App) {
 	app.AddTabScreen(TabTraffic, "Traffic", d.wrapTab(d.traffic))
 	app.AddTabScreen(TabRoutes, "Routes & Pools", d.wrapTab(d.routes))
 	app.AddTabScreen(TabSettings, "Settings", d.wrapTab(d.settings))
+	app.AddTabScreen(TabShare, "Share", d.wrapTab(d.share))
 
 	app.SetStatus("trecta", d.source.Label())
 	app.OnKeyRune('/', func() {
@@ -212,6 +224,12 @@ func (d *Dashboard) dispatchDataMsg(msg tea.Msg) bool {
 			updated, _ := d.settings.Update(msg)
 			if ss, ok := updated.(*settingsScreen); ok {
 				d.settings = ss
+			}
+		}
+		if d.share != nil {
+			updated, _ := d.share.Update(msg)
+			if sh, ok := updated.(*shareScreen); ok {
+				d.share = sh
 			}
 		}
 		return true
@@ -340,6 +358,15 @@ func (d *Dashboard) OpenOmnibar() {
 			Route:       "/settings",
 			Action: func() tea.Cmd {
 				app.SetActiveTab(TabSettings)
+				return nil
+			},
+		},
+		{
+			Title:       "Switch to Share",
+			Description: "View PAC URL, listener/outbound links, full config URI, and QR codes",
+			Route:       "/share",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabShare)
 				return nil
 			},
 		},
