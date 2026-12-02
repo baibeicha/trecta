@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -219,5 +222,122 @@ func TestCollectTUNExcludeCIDRs(t *testing.T) {
 		if !seen {
 			t.Fatalf("missing expected excluded CIDR %s in %v", cidr, got)
 		}
+	}
+}
+
+func TestDaemonSettingsAPIAndSave(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "trecta.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`trecta:
+  default_outbound: direct
+  outbounds:
+    - name: direct
+      type: direct
+    - name: blocked
+      type: block
+`), 0o600); err != nil {
+		t.Fatalf("write trecta.yaml: %v", err)
+	}
+
+	cfg := trectacore.DefaultConfig()
+	cfg.Listeners = []trectacore.ListenerConfig{{Name: "proxy", Type: "mixed", Listen: "127.0.0.1:0"}}
+	cfg.Outbounds = append(cfg.Outbounds, trectacore.OutboundConfig{Name: "blocked", Type: "block"})
+
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			ConfigPath: cfgPath,
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() {
+		_ = app.Close(context.Background())
+	}()
+
+	d, err := app.Container().Resolve[*Daemon]()
+	if err != nil {
+		t.Fatalf("Resolve Daemon: %v", err)
+	}
+	srv, err := app.Container().Resolve[*web.Server]()
+	if err != nil {
+		t.Fatalf("Resolve web.Server: %v", err)
+	}
+
+	baseURL := "http://" + srv.Addr()
+
+	resp, err := http.Get(baseURL + "/api/v1/settings")
+	if err != nil {
+		t.Fatalf("GET /api/v1/settings: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status = %d", resp.StatusCode)
+	}
+	var snap SettingsSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /api/v1/settings: %v", err)
+	}
+	if snap.DefaultOutbound != "direct" || snap.MITM.Enabled || snap.ChaosDisabled {
+		t.Fatalf("unexpected initial settings snapshot: %+v", snap)
+	}
+
+	snap.DefaultOutbound = "blocked"
+	snap.ChaosDisabled = true
+	snap.MITM.Enabled = true
+	snap.MITM.CertPath = filepath.Join(dir, "ca.crt")
+	snap.MITM.KeyPath = filepath.Join(dir, "ca.key")
+	snap.VCR = trectacore.VCRConfig{
+		Mode:   "replay",
+		DBPath: filepath.Join(dir, "vcr.sqlite"),
+	}
+	snap.DNS.DefaultUpstreams = []string{"udp://1.1.1.1:53"}
+	snap.DNS.DoHUseGET = true
+	snap.SysProxy.Bypass = []string{"localhost", "10.*"}
+	snap.Listeners = nil // Keep existing ephemeral test listener bound cleanly.
+
+	body, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal settings update: %v", err)
+	}
+	postResp, err := http.Post(baseURL+"/api/v1/settings", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/v1/settings: %v", err)
+	}
+	defer postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(postResp.Body)
+		t.Fatalf("POST /api/v1/settings status = %d: %s", postResp.StatusCode, string(rawErr))
+	}
+
+	after := d.SettingsInfo()
+	if after.DefaultOutbound != "blocked" || !after.MITM.Enabled || !after.ChaosDisabled || after.VCR.Mode != "replay" || !after.DNS.DoHUseGET {
+		t.Fatalf("expected live settings updated, got %+v", after)
+	}
+
+	saveResp, err := http.Post(baseURL+"/api/v1/settings/save", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/v1/settings/save: %v", err)
+	}
+	defer saveResp.Body.Close()
+	if saveResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v1/settings/save status = %d", saveResp.StatusCode)
+	}
+
+	ovBytes, err := os.ReadFile(filepath.Join(dir, "trecta.routes.json"))
+	if err != nil {
+		t.Fatalf("expected override file written alongside temp config: %v", err)
+	}
+	ovText := string(ovBytes)
+	if !strings.Contains(ovText, `"blocked"`) || !strings.Contains(ovText, `"replay"`) {
+		t.Fatalf("expected persisted settings in override json, got:\n%s", ovText)
 	}
 }

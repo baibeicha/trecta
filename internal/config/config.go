@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/baibeicha/flecta"
 	fconfig "github.com/baibeicha/flecta/config"
@@ -23,6 +24,16 @@ type RoutesOverride struct {
 	SSRF            *trectacore.SSRFConfig      `json:"ssrf,omitempty"`
 	Routes          []trectacore.RouteConfig    `json:"routes,omitempty"`
 	Outbounds       []trectacore.OutboundConfig `json:"outbounds,omitempty"`
+	DNS             *trectacore.DNSConfig       `json:"dns,omitempty"`
+	MITM            *trectacore.MITMConfig      `json:"mitm,omitempty"`
+	VCR             *trectacore.VCRConfig       `json:"vcr,omitempty"`
+	TUN             *trectacore.TUNConfig       `json:"tun,omitempty"`
+	SysProxy        *trectacore.SysProxyConfig  `json:"sysproxy,omitempty"`
+	ChaosDisabled   *bool                       `json:"chaos_disabled,omitempty"`
+	DialTimeout     *time.Duration              `json:"dial_timeout,omitempty"`
+	IdleTimeout     *time.Duration              `json:"idle_timeout,omitempty"`
+	RingBufferSize  *int                        `json:"ring_buffer_size,omitempty"`
+	Listeners       []trectacore.ListenerConfig `json:"listeners,omitempty"`
 }
 
 // OverridePath returns the sidecar routes override path for configPath.
@@ -161,6 +172,36 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 			merged[i] = ob
 		}
 		cfg.Outbounds = merged
+	}
+	if ov.DNS != nil {
+		cfg.DNS = *ov.DNS
+	}
+	if ov.MITM != nil {
+		cfg.MITM = *ov.MITM
+	}
+	if ov.VCR != nil {
+		cfg.VCR = *ov.VCR
+	}
+	if ov.TUN != nil {
+		cfg.TUN = *ov.TUN
+	}
+	if ov.SysProxy != nil {
+		cfg.SysProxy = *ov.SysProxy
+	}
+	if ov.ChaosDisabled != nil {
+		cfg.Chaos.Disabled = *ov.ChaosDisabled
+	}
+	if ov.DialTimeout != nil && *ov.DialTimeout > 0 {
+		cfg.DialTimeout = *ov.DialTimeout
+	}
+	if ov.IdleTimeout != nil && *ov.IdleTimeout > 0 {
+		cfg.IdleTimeout = *ov.IdleTimeout
+	}
+	if ov.RingBufferSize != nil && *ov.RingBufferSize > 0 {
+		cfg.RingBufferSize = *ov.RingBufferSize
+	}
+	if len(ov.Listeners) > 0 {
+		cfg.Listeners = ov.Listeners
 	}
 	return nil
 }

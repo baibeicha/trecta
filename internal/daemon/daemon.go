@@ -48,6 +48,30 @@ type Options struct {
 	VCRDB          string
 }
 
+// SettingsSnapshot represents all live-tunable modes and configuration values
+// exposed via GET/POST /api/v1/settings and edited in the TUI Settings tab.
+type SettingsSnapshot struct {
+	ConfigPath      string                      `json:"config_path,omitempty"`
+	OverridePath    string                      `json:"override_path,omitempty"`
+	EnvPath         string                      `json:"env_path,omitempty"`
+	Listeners       []trectacore.ListenerConfig `json:"listeners"`
+	DefaultOutbound string                      `json:"default_outbound"`
+	SSRF            trectacore.SSRFConfig       `json:"ssrf"`
+	DNS             trectacore.DNSConfig        `json:"dns"`
+	MITM            trectacore.MITMConfig       `json:"mitm"`
+	VCR             trectacore.VCRConfig        `json:"vcr"`
+	TUN             trectacore.TUNConfig        `json:"tun"`
+	SysProxy        trectacore.SysProxyConfig   `json:"sysproxy"`
+	ChaosDisabled   bool                        `json:"chaos_disabled"`
+	ChaosRulesCount int                         `json:"chaos_rules_count"`
+	DialTimeout     time.Duration               `json:"dial_timeout"`
+	IdleTimeout     time.Duration               `json:"idle_timeout"`
+	RingBufferSize  int                         `json:"ring_buffer_size"`
+	OutboundNames   []string                    `json:"outbound_names,omitempty"`
+	TUNActive       bool                        `json:"tun_active"`
+	SysProxyActive  bool                        `json:"sysproxy_active"`
+}
+
 // RoutesSnapshot describes active routing, SSRF, outbound configuration,
 // and runtime mode indicators exposed via GET /api/v1/routes and consumed by the TUI.
 type RoutesSnapshot struct {
@@ -84,6 +108,7 @@ type Daemon struct {
 	listeners     []net.Listener
 	tunRunner     *tun.Runner
 	sysProxyOwned bool
+	runCtx        context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 }
@@ -261,8 +286,8 @@ func (d *Daemon) ToggleSysProxy(enable bool) (bool, error) {
 	return st.Enabled, nil
 }
 
-// SaveRoutesOverride writes the active routing/SSRF/outbound overrides to the
-// sidecar override file without touching secrets in the main YAML config.
+// SaveRoutesOverride writes the active routing/SSRF/outbound and settings
+// overrides to the sidecar override file without touching secrets in YAML.
 func (d *Daemon) SaveRoutesOverride() (string, error) {
 	d.mu.Lock()
 	cfg := d.cfg
@@ -271,17 +296,373 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 	if cfg == nil {
 		return "", errors.New("daemon: nil config")
 	}
-	ssrfCopy := cfg.SSRF
+	ssrfCopy := trectacore.SSRFConfig{
+		DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
+		AllowCIDRs:          append([]string(nil), cfg.SSRF.AllowCIDRs...),
+		DenyCIDRs:           append([]string(nil), cfg.SSRF.DenyCIDRs...),
+	}
+	dnsCopy := trectacore.DNSConfig{
+		DefaultUpstreams: append([]string(nil), cfg.DNS.DefaultUpstreams...),
+		Rules:            append([]trectacore.DNSRuleConfig(nil), cfg.DNS.Rules...),
+		MinTTL:           cfg.DNS.MinTTL,
+		MaxTTL:           cfg.DNS.MaxTTL,
+		QueryTimeout:     cfg.DNS.QueryTimeout,
+		DoHUseGET:        cfg.DNS.DoHUseGET,
+	}
+	mitmCopy := trectacore.MITMConfig{
+		Enabled:         cfg.MITM.Enabled,
+		CertPath:        cfg.MITM.CertPath,
+		KeyPath:         cfg.MITM.KeyPath,
+		BypassDomains:   append([]string(nil), cfg.MITM.BypassDomains...),
+		BypassSuffixes:  append([]string(nil), cfg.MITM.BypassSuffixes...),
+		MaxCaptureBytes: cfg.MITM.MaxCaptureBytes,
+	}
+	vcrCopy := cfg.VCR
+	tunCopy := trectacore.TUNConfig{
+		Enabled:       cfg.TUN.Enabled,
+		Name:          cfg.TUN.Name,
+		MTU:           cfg.TUN.MTU,
+		Addr:          cfg.TUN.Addr,
+		DNS:           cfg.TUN.DNS,
+		ExcludeCIDRs:  append([]string(nil), cfg.TUN.ExcludeCIDRs...),
+		BypassDomains: append([]string(nil), cfg.TUN.BypassDomains...),
+		FakeIPPrefix:  cfg.TUN.FakeIPPrefix,
+	}
+	sysCopy := trectacore.SysProxyConfig{
+		Enabled: cfg.SysProxy.Enabled,
+		Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
+	}
+	chaosDisabled := cfg.Chaos.Disabled
+	dialTimeout := cfg.DialTimeout
+	idleTimeout := cfg.IdleTimeout
+	ringSize := cfg.RingBufferSize
+
 	ov := config.RoutesOverride{
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF:            &ssrfCopy,
-		Routes:          cfg.Routes,
-		Outbounds:       cfg.Outbounds,
+		Routes:          append([]trectacore.RouteConfig(nil), cfg.Routes...),
+		Outbounds:       append([]trectacore.OutboundConfig(nil), cfg.Outbounds...),
+		DNS:             &dnsCopy,
+		MITM:            &mitmCopy,
+		VCR:             &vcrCopy,
+		TUN:             &tunCopy,
+		SysProxy:        &sysCopy,
+		ChaosDisabled:   &chaosDisabled,
+		DialTimeout:     &dialTimeout,
+		IdleTimeout:     &idleTimeout,
+		RingBufferSize:  &ringSize,
+		Listeners:       append([]trectacore.ListenerConfig(nil), cfg.Listeners...),
 	}
 	if err := config.SaveRoutesOverride(cfgPath, ov); err != nil {
 		return "", err
 	}
 	return config.OverridePath(cfgPath), nil
+}
+
+// SettingsInfo returns a copy of all runtime settings and mode states.
+func (d *Daemon) SettingsInfo() SettingsSnapshot {
+	d.mu.Lock()
+	cfg := d.cfg
+	cfgPath := d.configPath
+	envPath := d.envPath
+	tunActive := d.tunRunner != nil
+	sysOwned := d.sysProxyOwned
+	d.mu.Unlock()
+	if cfg == nil {
+		cfg = trectacore.DefaultConfig()
+	}
+
+	outNames := make([]string, 0, len(cfg.Outbounds)+1)
+	for _, ob := range cfg.Outbounds {
+		if ob.Name != "" && !slices.Contains(outNames, ob.Name) {
+			outNames = append(outNames, ob.Name)
+		}
+	}
+	if !slices.Contains(outNames, "direct") {
+		outNames = append(outNames, "direct")
+	}
+	if !slices.Contains(outNames, "block") {
+		outNames = append(outNames, "block")
+	}
+
+	sysActive := sysOwned
+	if st, err := d.sysMgr.Status(); err == nil {
+		sysActive = st.Enabled || sysOwned
+	} else if cfg.SysProxy.Enabled {
+		sysActive = true
+	}
+
+	sysCopy := cfg.SysProxy
+	sysCopy.Enabled = sysActive
+	tunCopy := cfg.TUN
+	tunCopy.Enabled = tunActive
+
+	return SettingsSnapshot{
+		ConfigPath:      cfgPath,
+		OverridePath:    config.OverridePath(cfgPath),
+		EnvPath:         envPath,
+		Listeners:       append([]trectacore.ListenerConfig(nil), cfg.Listeners...),
+		DefaultOutbound: cfg.DefaultOutbound,
+		SSRF: trectacore.SSRFConfig{
+			DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
+			AllowCIDRs:          append([]string(nil), cfg.SSRF.AllowCIDRs...),
+			DenyCIDRs:           append([]string(nil), cfg.SSRF.DenyCIDRs...),
+		},
+		DNS: trectacore.DNSConfig{
+			DefaultUpstreams: append([]string(nil), cfg.DNS.DefaultUpstreams...),
+			Rules:            append([]trectacore.DNSRuleConfig(nil), cfg.DNS.Rules...),
+			MinTTL:           cfg.DNS.MinTTL,
+			MaxTTL:           cfg.DNS.MaxTTL,
+			QueryTimeout:     cfg.DNS.QueryTimeout,
+			DoHUseGET:        cfg.DNS.DoHUseGET,
+		},
+		MITM: trectacore.MITMConfig{
+			Enabled:         cfg.MITM.Enabled,
+			CertPath:        cfg.MITM.CertPath,
+			KeyPath:         cfg.MITM.KeyPath,
+			BypassDomains:   append([]string(nil), cfg.MITM.BypassDomains...),
+			BypassSuffixes:  append([]string(nil), cfg.MITM.BypassSuffixes...),
+			MaxCaptureBytes: cfg.MITM.MaxCaptureBytes,
+		},
+		VCR: cfg.VCR,
+		TUN: trectacore.TUNConfig{
+			Enabled:       tunCopy.Enabled,
+			Name:          cfg.TUN.Name,
+			MTU:           cfg.TUN.MTU,
+			Addr:          cfg.TUN.Addr,
+			DNS:           cfg.TUN.DNS,
+			ExcludeCIDRs:  append([]string(nil), cfg.TUN.ExcludeCIDRs...),
+			BypassDomains: append([]string(nil), cfg.TUN.BypassDomains...),
+			FakeIPPrefix:  cfg.TUN.FakeIPPrefix,
+		},
+		SysProxy: trectacore.SysProxyConfig{
+			Enabled: sysCopy.Enabled,
+			Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
+		},
+		ChaosDisabled:   cfg.Chaos.Disabled,
+		ChaosRulesCount: len(cfg.Chaos.Rules),
+		DialTimeout:     cfg.DialTimeout,
+		IdleTimeout:     cfg.IdleTimeout,
+		RingBufferSize:  cfg.RingBufferSize,
+		OutboundNames:   outNames,
+		TUNActive:       tunActive,
+		SysProxyActive:  sysActive,
+	}
+}
+
+// InstallUserCA initializes trecta's local MITM Root CA (if absent) and installs
+// it into the Windows user Trusted Root store.
+func (d *Daemon) InstallUserCA() (string, error) {
+	d.mu.Lock()
+	cfg := d.cfg
+	d.mu.Unlock()
+
+	var certPath, keyPath string
+	if cfg != nil {
+		certPath = cfg.MITM.CertPath
+		keyPath = cfg.MITM.KeyPath
+	}
+	if certPath == "" || keyPath == "" {
+		certPath, keyPath = ca.DefaultPaths("")
+	}
+	caObj, err := ca.Init(certPath, keyPath)
+	if err != nil {
+		return "", err
+	}
+	if err := ca.InstallUserRoot(certPath); err != nil {
+		return "", err
+	}
+	d.engine.SetMITMCA(caObj)
+	return certPath, nil
+}
+
+// ApplySettingsUpdate applies runtime mode switches and configuration updates
+// onto the live Daemon, starting/stopping SysProxy, TUN, MITM, and VCR cleanly.
+func (d *Daemon) ApplySettingsUpdate(patch SettingsSnapshot) error {
+	d.mu.Lock()
+	base := d.cfg
+	tunWasRunning := d.tunRunner != nil
+	sysOwned := d.sysProxyOwned
+	running := len(d.listeners) > 0
+	oldListenAddrs := append([]string(nil), d.listenAddrs...)
+	d.mu.Unlock()
+	if base == nil {
+		base = trectacore.DefaultConfig()
+	}
+
+	next := *base
+	if len(patch.Listeners) > 0 {
+		next.Listeners = append([]trectacore.ListenerConfig(nil), patch.Listeners...)
+	}
+	if strings.TrimSpace(patch.DefaultOutbound) != "" {
+		next.DefaultOutbound = strings.TrimSpace(patch.DefaultOutbound)
+	}
+	next.SSRF = trectacore.SSRFConfig{
+		DenyPrivateNetworks: patch.SSRF.DenyPrivateNetworks,
+		AllowCIDRs:          append([]string(nil), patch.SSRF.AllowCIDRs...),
+		DenyCIDRs:           append([]string(nil), patch.SSRF.DenyCIDRs...),
+	}
+	next.DNS = trectacore.DNSConfig{
+		DefaultUpstreams: append([]string(nil), patch.DNS.DefaultUpstreams...),
+		Rules:            append([]trectacore.DNSRuleConfig(nil), patch.DNS.Rules...),
+		MinTTL:           patch.DNS.MinTTL,
+		MaxTTL:           patch.DNS.MaxTTL,
+		QueryTimeout:     patch.DNS.QueryTimeout,
+		DoHUseGET:        patch.DNS.DoHUseGET,
+	}
+	next.MITM = trectacore.MITMConfig{
+		Enabled:         patch.MITM.Enabled,
+		CertPath:        patch.MITM.CertPath,
+		KeyPath:         patch.MITM.KeyPath,
+		BypassDomains:   append([]string(nil), patch.MITM.BypassDomains...),
+		BypassSuffixes:  append([]string(nil), patch.MITM.BypassSuffixes...),
+		MaxCaptureBytes: patch.MITM.MaxCaptureBytes,
+	}
+	next.VCR = patch.VCR
+	next.TUN = trectacore.TUNConfig{
+		Enabled:       patch.TUN.Enabled,
+		Name:          patch.TUN.Name,
+		MTU:           patch.TUN.MTU,
+		Addr:          patch.TUN.Addr,
+		DNS:           patch.TUN.DNS,
+		ExcludeCIDRs:  append([]string(nil), patch.TUN.ExcludeCIDRs...),
+		BypassDomains: append([]string(nil), patch.TUN.BypassDomains...),
+		FakeIPPrefix:  patch.TUN.FakeIPPrefix,
+	}
+	next.SysProxy = trectacore.SysProxyConfig{
+		Enabled: patch.SysProxy.Enabled,
+		Bypass:  append([]string(nil), patch.SysProxy.Bypass...),
+	}
+	next.Chaos = base.Chaos
+	next.Chaos.Disabled = patch.ChaosDisabled
+	if patch.DialTimeout > 0 {
+		next.DialTimeout = patch.DialTimeout
+	}
+	if patch.IdleTimeout > 0 {
+		next.IdleTimeout = patch.IdleTimeout
+	}
+	if patch.RingBufferSize > 0 {
+		next.RingBufferSize = patch.RingBufferSize
+	}
+
+	if err := next.Validate(); err != nil {
+		return err
+	}
+
+	// Ensure MITM CA is loaded/generated when enabling MITM live.
+	if next.MITM.Enabled {
+		caObj, err := ca.LoadOrCreate(next.MITM.CertPath, next.MITM.KeyPath)
+		if err != nil {
+			return fmt.Errorf("daemon: init mitm ca: %w", err)
+		}
+		d.engine.SetMITMCA(caObj)
+	}
+
+	// Open or close persistent VCR SQLite store when VCR mode/path changes.
+	vcrMode := strings.ToLower(strings.TrimSpace(next.VCR.Mode))
+	if vcrMode != "" && vcrMode != "off" && strings.TrimSpace(next.VCR.DBPath) != "" {
+		d.mu.Lock()
+		needOpen := d.vcrStore == nil || next.VCR.DBPath != base.VCR.DBPath
+		oldVCR := d.vcrStore
+		d.mu.Unlock()
+		if needOpen {
+			sq, err := ivcr.OpenSQLite(context.Background(), next.VCR.DBPath)
+			if err != nil {
+				return fmt.Errorf("daemon: open vcr sqlite: %w", err)
+			}
+			d.mu.Lock()
+			d.vcrStore = sq
+			d.mu.Unlock()
+			d.engine.SetVCRStore(sq)
+			if oldVCR != nil {
+				_ = oldVCR.Close()
+			}
+		}
+	} else if vcrMode == "" || vcrMode == "off" {
+		d.mu.Lock()
+		oldVCR := d.vcrStore
+		d.vcrStore = nil
+		d.mu.Unlock()
+		d.engine.SetVCRStore(nil)
+		if oldVCR != nil {
+			_ = oldVCR.Close()
+		}
+	}
+
+	if err := d.ReloadConfig(&next); err != nil {
+		return err
+	}
+
+	// Rebind listeners only if running and the address list actually changed.
+	newListenAddrs := listenerAddresses(&next)
+	if running && len(newListenAddrs) > 0 && !slices.Equal(oldListenAddrs, newListenAddrs) {
+		if err := d.rebindListeners(newListenAddrs); err != nil {
+			return err
+		}
+	}
+
+	// Live Windows System Proxy sync.
+	if next.SysProxy.Enabled {
+		if running && (!sysOwned || !slices.Equal(base.SysProxy.Bypass, next.SysProxy.Bypass)) {
+			if _, err := d.ToggleSysProxy(true); err != nil {
+				return fmt.Errorf("daemon: enable sysproxy: %w", err)
+			}
+		}
+	} else if sysOwned {
+		if _, err := d.ToggleSysProxy(false); err != nil && !errors.Is(err, sysproxy.ErrUnsupported) {
+			return fmt.Errorf("daemon: restore sysproxy: %w", err)
+		}
+	}
+
+	// Live TUN start / stop / reconfigure.
+	if running {
+		tunNeedsRestart := next.TUN.Enabled && (!tunWasRunning || !equalTUNConfig(base.TUN, next.TUN))
+		if !next.TUN.Enabled && tunWasRunning {
+			if err := d.stopTUN(); err != nil {
+				return err
+			}
+		} else if tunNeedsRestart {
+			if err := d.stopTUN(); err != nil {
+				return err
+			}
+			if err := d.startTUN(&next); err != nil {
+				// Keep config consistent with reality if TUN failed (e.g. missing Admin).
+				d.mu.Lock()
+				if d.cfg != nil {
+					reverted := *d.cfg
+					reverted.TUN.Enabled = false
+					d.cfg = &reverted
+				}
+				d.mu.Unlock()
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func listenerAddresses(cfg *trectacore.Config) []string {
+	var addrs []string
+	if cfg == nil {
+		return addrs
+	}
+	for _, ln := range cfg.Listeners {
+		if a := strings.TrimSpace(ln.Listen); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	return addrs
+}
+
+func equalTUNConfig(a, b trectacore.TUNConfig) bool {
+	return a.Name == b.Name &&
+		a.MTU == b.MTU &&
+		a.Addr == b.Addr &&
+		a.DNS == b.DNS &&
+		a.FakeIPPrefix == b.FakeIPPrefix &&
+		slices.Equal(a.ExcludeCIDRs, b.ExcludeCIDRs) &&
+		slices.Equal(a.BypassDomains, b.BypassDomains)
 }
 
 // ApplyRoutesUpdate applies updated DefaultOutbound, SSRF, Routes, and Outbounds
@@ -405,18 +786,13 @@ func (d *Daemon) Init(ctx context.Context) error {
 
 	d.mu.Lock()
 	d.listeners = listeners
+	d.runCtx = runCtx
 	d.cancel = cancel
 	cfg := d.cfg
 	d.mu.Unlock()
 
 	for _, ln := range listeners {
-		d.wg.Add(1)
-		go func(l net.Listener) {
-			defer d.wg.Done()
-			if err := d.engine.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) {
-				d.log.Error("proxy server exited with error", "addr", l.Addr().String(), "err", err)
-			}
-		}(ln)
+		d.serveListener(ln)
 		d.log.Info("trecta listener started", "addr", ln.Addr().String())
 	}
 
@@ -439,29 +815,97 @@ func (d *Daemon) Init(ctx context.Context) error {
 	}
 
 	if cfg != nil && cfg.TUN.Enabled {
-		excludeCIDRs := collectTUNExcludeCIDRs(ctx, cfg)
-		runner, err := tun.NewRunner(tun.Config{
-			Name:          cfg.TUN.Name,
-			MTU:           cfg.TUN.MTU,
-			Addr:          cfg.TUN.Addr,
-			DNS:           cfg.TUN.DNS,
-			ExcludeCIDRs:  excludeCIDRs,
-			BypassDomains: cfg.TUN.BypassDomains,
-			FakeIPPrefix:  cfg.TUN.FakeIPPrefix,
-			DNSFallback:   d.engine.DNSResolver(),
-		}, d.engine)
-		if err != nil {
-			return fmt.Errorf("daemon: init tun: %w", err)
+		if err := d.startTUN(cfg); err != nil {
+			return err
 		}
-		if err := runner.Start(runCtx); err != nil {
-			return fmt.Errorf("daemon: start tun: %w", err)
-		}
-		d.mu.Lock()
-		d.tunRunner = runner
-		d.mu.Unlock()
-		d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr, "exclude_cidrs", excludeCIDRs)
 	}
 
+	return nil
+}
+
+func (d *Daemon) serveListener(ln net.Listener) {
+	d.wg.Add(1)
+	go func(l net.Listener) {
+		defer d.wg.Done()
+		if err := d.engine.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) {
+			d.log.Error("proxy server exited with error", "addr", l.Addr().String(), "err", err)
+		}
+	}(ln)
+}
+
+func (d *Daemon) rebindListeners(newAddrs []string) error {
+	newListeners := make([]net.Listener, 0, len(newAddrs))
+	for _, addr := range newAddrs {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			for _, prev := range newListeners {
+				_ = prev.Close()
+			}
+			return fmt.Errorf("daemon: listen %s: %w", addr, err)
+		}
+		newListeners = append(newListeners, ln)
+	}
+
+	d.mu.Lock()
+	oldListeners := d.listeners
+	d.listeners = newListeners
+	d.listenAddrs = append([]string(nil), newAddrs...)
+	d.mu.Unlock()
+
+	for _, oldLn := range oldListeners {
+		_ = oldLn.Close()
+	}
+	for _, ln := range newListeners {
+		d.serveListener(ln)
+		d.log.Info("trecta listener bound", "addr", ln.Addr().String())
+	}
+	return nil
+}
+
+func (d *Daemon) startTUN(cfg *trectacore.Config) error {
+	d.mu.Lock()
+	runCtx := d.runCtx
+	d.mu.Unlock()
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+
+	d.engine.SetBypassIfIndex(trectacore.DetectPhysicalIfIndex())
+	excludeCIDRs := collectTUNExcludeCIDRs(runCtx, cfg)
+	runner, err := tun.NewRunner(tun.Config{
+		Name:          cfg.TUN.Name,
+		MTU:           cfg.TUN.MTU,
+		Addr:          cfg.TUN.Addr,
+		DNS:           cfg.TUN.DNS,
+		ExcludeCIDRs:  excludeCIDRs,
+		BypassDomains: cfg.TUN.BypassDomains,
+		FakeIPPrefix:  cfg.TUN.FakeIPPrefix,
+		DNSFallback:   d.engine.DNSResolver(),
+	}, d.engine)
+	if err != nil {
+		d.engine.SetBypassIfIndex(0)
+		return fmt.Errorf("daemon: init tun: %w", err)
+	}
+	if err := runner.Start(runCtx); err != nil {
+		d.engine.SetBypassIfIndex(0)
+		return fmt.Errorf("daemon: start tun: %w", err)
+	}
+	d.mu.Lock()
+	d.tunRunner = runner
+	d.mu.Unlock()
+	d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr, "exclude_cidrs", excludeCIDRs)
+	return nil
+}
+
+func (d *Daemon) stopTUN() error {
+	d.mu.Lock()
+	tunRunner := d.tunRunner
+	d.tunRunner = nil
+	d.mu.Unlock()
+	d.engine.SetBypassIfIndex(0)
+	if tunRunner != nil {
+		return tunRunner.Close()
+	}
 	return nil
 }
 
@@ -489,16 +933,27 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		}
 	}
 	if tunRunner != nil {
+		d.engine.SetBypassIfIndex(0)
 		if err := tunRunner.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("tun close: %w", err))
 		}
 	}
 
+	d.mu.Lock()
+	oldListeners := d.listeners
+	d.listeners = nil
+	vcrStore := d.vcrStore
+	d.vcrStore = nil
+	d.mu.Unlock()
+	for _, ln := range oldListeners {
+		_ = ln.Close()
+	}
+
 	if err := d.engine.Shutdown(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	if d.vcrStore != nil {
-		if err := d.vcrStore.Close(); err != nil {
+	if vcrStore != nil {
+		if err := vcrStore.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -549,6 +1004,47 @@ func (d *Daemon) Routes(r *web.Router) {
 			return RoutesSnapshot{}, web.BadRequest(err.Error())
 		}
 		return d.RoutesInfo(), nil
+	})
+
+	r.GET("/api/v1/settings", func(context.Context) (SettingsSnapshot, error) {
+		return d.SettingsInfo(), nil
+	})
+
+	r.POST("/api/v1/settings", func(ctx context.Context) (SettingsSnapshot, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return SettingsSnapshot{}, web.BadRequest("empty body")
+		}
+		var patch SettingsSnapshot
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&patch); err != nil {
+			return SettingsSnapshot{}, web.BadRequest("invalid settings json: " + err.Error())
+		}
+		if err := d.ApplySettingsUpdate(patch); err != nil {
+			return SettingsSnapshot{}, web.BadRequest(err.Error())
+		}
+		return d.SettingsInfo(), nil
+	})
+
+	r.POST("/api/v1/settings/save", func(context.Context) (map[string]any, error) {
+		path, err := d.SaveRoutesOverride()
+		if err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return map[string]any{
+			"saved": true,
+			"path":  path,
+		}, nil
+	})
+
+	r.POST("/api/v1/ca/install", func(context.Context) (map[string]any, error) {
+		certPath, err := d.InstallUserCA()
+		if err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return map[string]any{
+			"installed": true,
+			"cert_path": certPath,
+		}, nil
 	})
 
 	r.POST("/api/v1/reload", func(ctx context.Context) (map[string]any, error) {
