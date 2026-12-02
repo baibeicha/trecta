@@ -618,9 +618,11 @@ func (d *Daemon) Routes(r *web.Router) {
 	})
 
 	r.GET("/api/v1/captures/{id}/curl", func(ctx context.Context) (map[string]any, error) {
-		var id string
-		if req := web.Request(ctx); req != nil {
-			id = req.PathValue("id")
+		id := web.ParamsFrom(ctx).Get("id")
+		if id == "" {
+			if req := web.Request(ctx); req != nil {
+				id = req.PathValue("id")
+			}
 		}
 		ex, ok := d.engine.CaptureByID(id)
 		if !ok {

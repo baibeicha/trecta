@@ -124,13 +124,43 @@ func TestDaemonFlectaLifecycleAndControlAPI(t *testing.T) {
 		t.Fatalf("unexpected routes snapshot: %+v", routesSnap)
 	}
 
-	// Verify ReloadConfig and POST /api/v1/reload.
+	// Verify GET /api/v1/connections returns serialized TrafficEvents (including time.Duration).
+	connResp, err := http.Get("http://" + srv.Addr() + "/api/v1/connections?limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/v1/connections failed: %v", err)
+	}
+	defer connResp.Body.Close()
+	if connResp.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected /api/v1/connections status: %d", connResp.StatusCode)
+	}
+	var connSnap struct {
+		Count  int                     `json:"count"`
+		Events []pipeline.TrafficEvent `json:"events"`
+	}
+	if err := json.NewDecoder(connResp.Body).Decode(&connSnap); err != nil {
+		t.Fatalf("decode /api/v1/connections: %v", err)
+	}
+	if connSnap.Count < 1 || len(connSnap.Events) < 1 {
+		t.Fatalf("expected >=1 traffic event in /api/v1/connections, got %+v", connSnap)
+	}
+
+	// Verify ReloadConfig and POST /api/v1/reload with time.Duration pool fields.
 	nextCfg := trectacore.DefaultConfig()
 	nextCfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	nextCfg.Outbounds = append(nextCfg.Outbounds, trectacore.OutboundConfig{
+		Name: "fast-pool",
+		Type: "pool",
+		Pool: &trectacore.PoolConfig{
+			Strategy:      "round-robin",
+			FailThreshold: 2,
+			Cooldown:      5 * time.Second,
+			Members:       []string{"direct"},
+		},
+	})
 	nextCfg.Routes = []trectacore.RouteConfig{
 		{
 			Match:    trectacore.MatchRule{DomainSuffix: []string{".example.com"}},
-			Outbound: "direct",
+			Outbound: "fast-pool",
 		},
 	}
 	payload, err := json.Marshal(nextCfg)
@@ -147,6 +177,14 @@ func TestDaemonFlectaLifecycleAndControlAPI(t *testing.T) {
 	}
 	if d.Snapshot().ReloadCount != 1 {
 		t.Fatalf("expected ReloadCount=1, got %d", d.Snapshot().ReloadCount)
+	}
+	routesAfter, err := http.Get("http://" + srv.Addr() + "/api/v1/routes")
+	if err != nil {
+		t.Fatalf("GET /api/v1/routes after reload failed: %v", err)
+	}
+	defer routesAfter.Body.Close()
+	if routesAfter.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected /api/v1/routes status after pool reload: %d", routesAfter.StatusCode)
 	}
 	if got := d.RoutesInfo(); len(got.Routes) != 1 {
 		t.Fatalf("expected 1 route after reload, got %+v", got.Routes)
