@@ -52,6 +52,7 @@ type trafficScreen struct {
 	focusedPanel     int // 0: Engine Status, 1: Selected / Mode, 2: Live Traffic
 	panes            paneLayout
 	lastStatusArea   buffer.Rect
+	lastModeRow      buffer.Rect
 	lastSelArea      buffer.Rect
 	lastTableArea    buffer.Rect
 	dblClick         doubleClickTracker
@@ -406,6 +407,10 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			switch {
 			case s.lastStatusArea.Contains(msg.X, msg.Y):
 				s.focusedPanel = 0
+				if !s.lastModeRow.IsEmpty() && s.lastModeRow.Contains(msg.X, msg.Y) {
+					s.cycleMode()
+					return s, nil
+				}
 			case s.lastSelArea.Contains(msg.X, msg.Y):
 				s.focusedPanel = 1
 			case s.lastTableArea.Contains(msg.X, msg.Y):
@@ -618,11 +623,15 @@ func (s *trafficScreen) View(f *tea.Frame) {
 		if activeProxy == "" {
 			activeProxy = "-"
 		}
+		proxyDisp := activeProxy
+		if st, ok := s.modes.GroupStatuses[activeProxy]; ok && st.Leader != "" {
+			proxyDisp = activeProxy + " -> " + st.Leader
+		}
 		lines = append(lines, struct {
 			text  string
 			color cell.Color
 			mod   cell.Modifier
-		}{"Proxy:        " + activeProxy, cell.ColorHex("#00FFAA"), cell.AttrBold})
+		}{"Proxy:        " + proxyDisp, cell.ColorHex("#00FFAA"), cell.AttrBold})
 
 		exitIP := s.probe.Current.ExitIP
 		if exitIP == "" {
@@ -718,11 +727,16 @@ func (s *trafficScreen) View(f *tea.Frame) {
 			}{"Err: " + s.connErr, cell.ColorHex("#FF5555"), 0})
 		}
 		maxLineW := max(1, sideInner.Width-2)
+		s.lastModeRow = buffer.Rect{}
 		for i, ln := range lines {
 			if i >= sideInner.Height {
 				break
 			}
-			drawClippedLine(f.Buffer, sideInner.X+1, sideInner.Y+i, maxLineW, ln.text, ln.color, cell.DefaultColor(), ln.mod)
+			rowY := sideInner.Y + i
+			if strings.HasPrefix(ln.text, "Mode:") {
+				s.lastModeRow = buffer.NewRect(sideInner.X+1, rowY, maxLineW, 1)
+			}
+			drawClippedLine(f.Buffer, sideInner.X+1, rowY, maxLineW, ln.text, ln.color, cell.DefaultColor(), ln.mod)
 		}
 	}
 
@@ -764,7 +778,7 @@ func (s *trafficScreen) View(f *tea.Frame) {
 				struct {
 					text  string
 					color cell.Color
-				}{fmt.Sprintf("Subj: %s", emptyDash(ev.Request.Subject.ID)), cell.Color256(245)},
+				}{fmt.Sprintf("Subj: %s | Proc: %s", emptyDash(ev.Request.Subject.ID), emptyDash(ev.Request.ProcessName)), cell.Color256(245)},
 			)
 			if ev.BlockedReason != "" {
 				selLines = append(selLines, struct {

@@ -26,6 +26,11 @@ const (
 	defaultOutboundsPct = 42
 )
 
+type diagToolbarBtn struct {
+	id   string
+	rect buffer.Rect
+}
+
 type routesScreen struct {
 	window.BaseScreen
 
@@ -51,6 +56,7 @@ type routesScreen struct {
 	diagramMode     bool
 	diagram         *diagramView
 	lastDiagramArea buffer.Rect
+	diagButtons     []diagToolbarBtn
 	pendingModal    window.Modal
 
 	focusedPanel int // 0: SSRF, 1: Outbounds, 2: Routes
@@ -58,10 +64,12 @@ type routesScreen struct {
 	outboundsPct int
 	panes        paneLayout
 
-	lastSSRFArea buffer.Rect
-	lastObArea   buffer.Rect
-	lastRtArea   buffer.Rect
-	ssrfDblClick doubleClickTracker
+	lastSSRFArea    buffer.Rect
+	lastObArea      buffer.Rect
+	lastRtArea      buffer.Rect
+	tableModeBtn    buffer.Rect
+	tableDiagramBtn buffer.Rect
+	ssrfDblClick    doubleClickTracker
 	obDblClick   doubleClickTracker
 	rtDblClick   doubleClickTracker
 }
@@ -84,13 +92,13 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 	}
 	s.diagram.SetCallbacks(
 		func(layout map[string]config.DiagramNodePos) {
-			s.snapshot.Diagram = layout
+			s.snapshot.Diagram = cloneDiagramLayoutMap(layout)
 			if s.onSaveDiagram != nil {
 				if err := s.onSaveDiagram(layout); err != nil {
 					s.loadErr = err.Error()
 				} else {
 					s.loadErr = ""
-					s.statusNote = "Saved diagram layout"
+					s.statusNote = "Layout saved"
 				}
 			}
 		},
@@ -154,7 +162,23 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 			if target == "" {
 				target = "round-robin"
 			}
-			poolInfo = fmt.Sprintf("[%s] fail=%d cd=%s", strings.Join(ob.Pool.Members, ", "), ob.Pool.FailThreshold, ob.Pool.Cooldown)
+			mems := ob.Pool.Members
+			if st, ok := s.snapshot.GroupStatuses[ob.Name]; ok && (st.Leader != "" || len(st.Members) > 0) {
+				alive := 0
+				for _, mh := range st.Members {
+					if mh.Healthy {
+						alive++
+					}
+				}
+				lead := emptyDash(st.Leader)
+				if len(st.Members) > 0 {
+					poolInfo = fmt.Sprintf("lead:%s · %d/%d alive", lead, alive, len(st.Members))
+				} else {
+					poolInfo = fmt.Sprintf("lead:%s · [%s]", lead, strings.Join(mems, ","))
+				}
+			} else {
+				poolInfo = fmt.Sprintf("[%s] fail=%d cd=%s", strings.Join(mems, ", "), ob.Pool.FailThreshold, ob.Pool.Cooldown)
+			}
 		case ob.LocalAddr != "":
 			poolInfo = "local=" + ob.LocalAddr
 		case ob.Transport != "":
@@ -392,6 +416,11 @@ func (s *routesScreen) benchmarkGroup(groupName string) {
 
 func (s *routesScreen) handleDiagramConnect(srcID, dstID string) {
 	switch {
+	case srcID == "default:policy" && (strings.HasPrefix(dstID, "group:") || strings.HasPrefix(dstID, "outbound:")):
+		target := strings.TrimPrefix(strings.TrimPrefix(dstID, "group:"), "outbound:")
+		next := cloneSnapshot(s.snapshot)
+		next.DefaultOutbound = target
+		_ = s.applyPatch(next)
 	case strings.HasPrefix(srcID, "rule:") && (strings.HasPrefix(dstID, "group:") || strings.HasPrefix(dstID, "outbound:")):
 		idx, err := strconv.Atoi(strings.TrimPrefix(srcID, "rule:"))
 		if err != nil || idx < 0 || idx >= len(s.snapshot.Routes) {
@@ -430,6 +459,10 @@ func (s *routesScreen) handleDiagramConnect(srcID, dstID string) {
 
 func (s *routesScreen) modalForDiagramNode(nodeID string) window.Modal {
 	switch {
+	case nodeID == "default:policy":
+		return newSSRFEditModal(cloneSnapshot(s.snapshot), s.applyPatch)
+	case nodeID == "placeholder:group":
+		return s.openAddGroupModal()
 	case strings.HasPrefix(nodeID, "rule:"):
 		idx, err := strconv.Atoi(strings.TrimPrefix(nodeID, "rule:"))
 		if err != nil || idx < 0 || idx >= len(s.snapshot.Routes) {
@@ -744,7 +777,9 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 	case statusMsg:
 		if msg.err == "" {
 			s.stats = msg.snap
-			s.syncDiagram()
+			if s.diagram != nil {
+				s.diagram.SetStats(s.stats)
+			}
 		}
 		return s, nil
 
@@ -772,6 +807,41 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 	}
 
 	if s.diagramMode && s.diagram != nil {
+		if mMsg, ok := msg.(tea.MouseMsg); ok && mMsg.Action == input.MousePress && mMsg.Button == input.MouseLeft {
+			for _, btn := range s.diagButtons {
+				if btn.rect.Contains(mMsg.X, mMsg.Y) {
+					switch btn.id {
+					case "mode":
+						s.cycleMode()
+					case "view":
+						s.diagramMode = false
+					case "add_rule":
+						if m := s.openAddRuleModal(); m != nil {
+							return s, window.ShowModal(m)
+						}
+					case "add_group":
+						if m := s.openAddGroupModal(); m != nil {
+							return s, window.ShowModal(m)
+						}
+					case "explain":
+						if m := s.openExplainRouteModal(); m != nil {
+							return s, window.ShowModal(m)
+						}
+					case "auto":
+						s.diagram.AutoLayout()
+						s.snapshot.Diagram = cloneDiagramLayoutMap(s.diagram.cloneLayout())
+						if s.onSaveDiagram != nil {
+							_ = s.onSaveDiagram(s.snapshot.Diagram)
+						}
+					case "hidedead":
+						s.diagram.ToggleHideDead()
+					case "wirestyle":
+						s.diagram.ToggleWireStyle()
+					}
+					return s, nil
+				}
+			}
+		}
 		if k, ok := msg.(tea.KeyMsg); ok && !k.Key.IsRelease() && k.Key.Type == input.KeyRune {
 			switch k.Key.Rune {
 			case 'v', 'V':
@@ -780,6 +850,10 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			case 'm', 'M':
 				s.cycleMode()
 				return s, nil
+			case 'n', 'N':
+				if m := s.openAddRuleModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
 			case 'g', 'G':
 				if m := s.openAddGroupModal(); m != nil {
 					return s, window.ShowModal(m)
@@ -788,7 +862,7 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if m := s.openExplainRouteModal(); m != nil {
 					return s, window.ShowModal(m)
 				}
-			case 'w':
+			case 'w', 'W':
 				if s.onSave != nil {
 					path, err := s.onSave()
 					if err != nil {
@@ -1009,6 +1083,15 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 
 		if msg.Action == input.MousePress && msg.Button == input.MouseLeft && s.lastSSRFArea.Contains(msg.X, msg.Y) {
+			if !s.tableDiagramBtn.IsEmpty() && s.tableDiagramBtn.Contains(msg.X, msg.Y) {
+				s.diagramMode = true
+				s.syncDiagram()
+				return s, nil
+			}
+			if !s.tableModeBtn.IsEmpty() && s.tableModeBtn.Contains(msg.X, msg.Y) {
+				s.cycleMode()
+				return s, nil
+			}
 			s.focusedPanel = 0
 			if s.ssrfDblClick.click(0) {
 				if cmd := s.openSelectedDetail(); cmd != nil {
@@ -1034,22 +1117,12 @@ func (s *routesScreen) View(f *tea.Frame) {
 			layout.Flex(1),
 			layout.Fixed(1),
 		)
-		modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
-		if modeStr == "-" {
-			modeStr = "RULE"
-		}
-		hdr := fmt.Sprintf(" Topology Diagram | Mode: %s | Default: %s", modeStr, emptyDash(s.snapshot.DefaultOutbound))
-		if s.loadErr != "" {
-			hdr += " | Err: " + s.loadErr
-		} else if s.statusNote != "" {
-			hdr += " | " + s.statusNote
-		}
-		drawClippedLine(f.Buffer, rows[0].X+1, rows[0].Y, max(1, rows[0].Width-2), hdr, cell.ColorHex("#00D2FF"), cell.DefaultColor(), cell.AttrBold)
+		s.drawDiagramHeader(f.Buffer, rows[0])
 		s.lastDiagramArea = rows[1]
 		if !s.lastDiagramArea.IsEmpty() {
 			s.diagram.View(f.Buffer, s.lastDiagramArea)
 		}
-		drawFooterBar(f.Buffer, rows[2], " V:Table | Drag:Move/Wire | Click:Select | Enter/DblClick:Edit | C:Wire | A:Auto | D:HideDead | T:Bench | M:Mode | G:Group | E:Explain")
+		drawFooterBar(f.Buffer, rows[2], " V:Table | Drag Card/Wire | C:Wire | Arrows:Nav | Shift+Arrows:Nudge | Wheel/HJKL:Pan | A:Auto | D:HideDead | P:Metro/Braille | N:+Rule | G:+Group | E:Explain | W:Save")
 		return
 	}
 
@@ -1102,6 +1175,28 @@ func (s *routesScreen) View(f *tea.Frame) {
 		}
 		line1 := fmt.Sprintf("Mode: %s  |  DenyPrivateNetworks: %s  |  Default: %s", modeStr, denyPriv, emptyDash(s.snapshot.DefaultOutbound))
 		drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y, maxSSRFW, line1, denyColor, cell.DefaultColor(), 0)
+		s.tableModeBtn = buffer.Rect{}
+		s.tableDiagramBtn = buffer.Rect{}
+		diagLabel := " [V] Diagram ◈ "
+		modeBtnLabel := " [M] " + modeStr + " "
+		diagW := len([]rune(diagLabel))
+		modeW := len([]rune(modeBtnLabel))
+		line1Len := len([]rune(line1))
+		if ssrfInner.Width >= line1Len+diagW+modeW+5 {
+			diagX := ssrfInner.Right() - diagW - 1
+			modeX := diagX - modeW - 1
+			modeCol := cell.ColorHex("#00FF88")
+			switch modeStr {
+			case "GLOBAL":
+				modeCol = cell.ColorHex("#00D2FF")
+			case "DIRECT":
+				modeCol = cell.ColorHex("#FFB86C")
+			}
+			f.Buffer.SetString(modeX, ssrfInner.Y, modeBtnLabel, cell.Color256(16), modeCol, cell.AttrBold)
+			f.Buffer.SetString(diagX, ssrfInner.Y, diagLabel, cell.Color256(16), cell.ColorHex("#00D2FF"), cell.AttrBold)
+			s.tableModeBtn = buffer.NewRect(modeX, ssrfInner.Y, modeW, 1)
+			s.tableDiagramBtn = buffer.NewRect(diagX, ssrfInner.Y, diagW, 1)
+		}
 		if ssrfInner.Height > 1 {
 			line2 := fmt.Sprintf("AllowCIDRs: [%s]  |  DenyCIDRs: [%s]",
 				strings.Join(s.snapshot.SSRF.AllowCIDRs, ", "),
@@ -1216,4 +1311,96 @@ func emptyDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func (s *routesScreen) drawDiagramHeader(buf *buffer.Buffer, area buffer.Rect) {
+	if buf == nil || area.IsEmpty() {
+		return
+	}
+	s.diagButtons = s.diagButtons[:0]
+
+	modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
+	if modeStr == "-" {
+		modeStr = "RULE"
+	}
+	modeColor := cell.ColorHex("#00FF88")
+	switch modeStr {
+	case "GLOBAL":
+		modeColor = cell.ColorHex("#00D2FF")
+	case "DIRECT":
+		modeColor = cell.ColorHex("#FFB86C")
+	}
+
+	hideDeadTxt := "OFF"
+	if s.diagram.hideDead {
+		hideDeadTxt = "ON"
+	}
+	wireTxt := s.diagram.WireStyleLabel()
+
+	pills := []struct {
+		id    string
+		label string
+		fg    cell.Color
+		bg    cell.Color
+	}{
+		{"mode", " [M] MODE:" + modeStr + " ", cell.Color256(16), modeColor},
+		{"view", " [V] Table ", cell.ColorHex("#D0D0E0"), cell.Color256(236)},
+		{"add_rule", " [N] +Rule ", cell.ColorHex("#00FFAA"), cell.Color256(236)},
+		{"add_group", " [G] +Group ", cell.ColorHex("#00D2FF"), cell.Color256(236)},
+		{"explain", " [E] What-If ", cell.ColorHex("#BD93F9"), cell.Color256(236)},
+		{"auto", " [A] Auto ", cell.ColorHex("#D0D0E0"), cell.Color256(236)},
+		{"hidedead", " [D] Dead:" + hideDeadTxt + " ", cell.ColorHex("#FFB86C"), cell.Color256(236)},
+		{"wirestyle", " [P] " + wireTxt + " ", cell.ColorHex("#00D2FF"), cell.Color256(236)},
+	}
+
+	x := area.X + 1
+	y := area.Y
+	for _, p := range pills {
+		w := len([]rune(p.label))
+		if x+w > area.Right() {
+			break
+		}
+		buf.SetString(x, y, p.label, p.fg, p.bg, cell.AttrBold)
+		s.diagButtons = append(s.diagButtons, diagToolbarBtn{
+			id:   p.id,
+			rect: buffer.NewRect(x, y, w, 1),
+		})
+		x += w + 1
+	}
+
+	if x < area.Right()-4 {
+		note := ""
+		noteCol := cell.ColorHex("#00FF88")
+		if s.loadErr != "" {
+			note = "Err: " + s.loadErr
+			noteCol = cell.ColorHex("#FF5555")
+		} else if s.statusNote != "" {
+			note = s.statusNote
+		}
+		if note != "" {
+			drawClippedLine(buf, x+1, y, area.Right()-x-2, note, noteCol, cell.DefaultColor(), 0)
+		}
+	}
+
+	if area.Height < 2 {
+		return
+	}
+	y2 := area.Y + 1
+	cols := s.diagram.columnGeoms(area.Width)
+	stageTitles := []struct {
+		x   int
+		txt string
+		col cell.Color
+	}{
+		{cols[0].X - s.diagram.panX, "① ROUTING RULES (top-down)", cell.ColorHex("#00FFAA")},
+		{cols[1].X - s.diagram.panX, "② PROXY GROUPS (pool/select)", cell.ColorHex("#00D2FF")},
+		{cols[2].X - s.diagram.panX, "③ OUTBOUNDS (exit & stats)", cell.ColorHex("#BD93F9")},
+	}
+	buf.SetString(area.X, y2, strings.Repeat("─", area.Width), cell.ColorHex("#3A3B52"), cell.DefaultColor(), cell.AttrNone)
+	for _, st := range stageTitles {
+		px := area.X + st.x
+		if px >= area.X && px < area.Right()-4 {
+			drawClippedLine(buf, px, y2, area.Right()-px-1, " "+st.txt+" ", st.col, cell.DefaultColor(), cell.AttrBold)
+		}
+	}
 }

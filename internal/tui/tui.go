@@ -17,6 +17,7 @@ func Run(controlURL string, opts ...fgui.Option) error {
 	app := flecta.New(
 		flecta.Set("flecta.goatui.title", "trecta"),
 		flecta.Set("flecta.goatui.mode", fgui.ModeApp),
+		flecta.Set("flecta.goatui.fps", 60),
 		flecta.Value[DataSource](src),
 		flecta.Of(NewDashboard),
 	)

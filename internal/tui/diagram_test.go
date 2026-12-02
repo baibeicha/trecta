@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
@@ -9,6 +10,7 @@ import (
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/pool"
 )
 
 func sampleDiagramData() (daemon.RoutesSnapshot, trectacore.StatsSnapshot, map[string]trectacore.ProbeResult) {
@@ -221,5 +223,123 @@ func TestDiagramViewAutoLayoutAndHideDead(t *testing.T) {
 	}
 	if len(grp.members) != 1 || grp.members[0] != "us-1" {
 		t.Fatalf("expected only healthy member [us-1], got %v", grp.members)
+	}
+}
+
+func TestDiagramViewNoJitterMidDragAndGroupStatuses(t *testing.T) {
+	dv := newDiagramView()
+	routes, stats, lat := sampleDiagramData()
+	routes.GroupStatuses = map[string]pool.PoolStatus{
+		"proxy": {
+			Strategy: "url-test",
+			Leader:   "us-1",
+			Members: []pool.MemberHealth{
+				{Name: "us-1", Healthy: true, LatencyMS: 20},
+				{Name: "de-dead", Healthy: false},
+			},
+		},
+	}
+
+	dv.SetData(routes, stats, lat, map[string]config.DiagramNodePos{
+		"rule:0": {X: 2, Y: 1},
+	})
+	area := buffer.NewRect(0, 0, 140, 40)
+	buf := buffer.NewBuffer(140, 40)
+	dv.View(buf, area)
+
+	// Start dragging rule:0
+	dv.Update(tea.MouseMsg{Mouse: input.Mouse{X: 10, Y: 2, Button: input.MouseLeft, Action: input.MousePress}}, area)
+	dv.Update(tea.MouseMsg{Mouse: input.Mouse{X: 18, Y: 8, Button: input.MouseLeft, Action: input.MouseDrag}}, area)
+	// Simulate 500ms telemetry tick + routes update arriving mid-drag: position must NOT snap back!
+	stats.TotalRequests = 999
+	dv.SetStats(stats)
+	dv.SetData(routes, stats, lat, map[string]config.DiagramNodePos{
+		"rule:0": {X: 2, Y: 1},
+	})
+	pos := dv.nodePos("rule:0")
+	if pos.X != 10 || pos.Y != 7 {
+		t.Fatalf("expected mid-drag position (10,7) preserved despite SetData/SetStats, got (%d,%d)", pos.X, pos.Y)
+	}
+	// Release with MouseMotion(MouseNone) safety net (as if released outside window)
+	dv.Update(tea.MouseMsg{Mouse: input.Mouse{X: 18, Y: 8, Button: input.MouseNone, Action: input.MouseMotion}}, area)
+	if dv.cardDragging {
+		t.Fatalf("expected cardDragging cleared on MouseMotion with MouseNone")
+	}
+
+	// Default catch-all node + wire style toggle + spatial nav + wheel pan
+	if _, ok := dv.findNode("default:policy"); !ok {
+		t.Fatalf("expected default:policy node to exist")
+	}
+	if !dv.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'p'}}, area) || dv.wireMode != wireStyleBraille {
+		t.Fatalf("expected 'p' to switch to wireStyleBraille")
+	}
+	dv.View(buf, area)
+	if !dv.Update(tea.MouseMsg{Mouse: input.Mouse{X: 50, Y: 10, Button: input.MouseWheelDown}}, area) || dv.panY != 2 {
+		t.Fatalf("expected MouseWheelDown to panY=2, got %d", dv.panY)
+	}
+	dv.selectedID = "rule:0"
+	dv.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRight}}, area)
+	if dv.selectedID != "group:proxy" {
+		t.Fatalf("expected KeyRight from rule:0 to select group:proxy, got %q", dv.selectedID)
+	}
+}
+
+func TestDiagramViewRoutesScreenToolbarAndMetro(t *testing.T) {
+	routes, stats, lat := sampleDiagramData()
+	routes.Mode = trectacore.ModeRule
+	routes.GroupStatuses = map[string]pool.PoolStatus{
+		"proxy": {
+			Strategy: "url-test",
+			Leader:   "us-1",
+			Members: []pool.MemberHealth{
+				{Name: "us-1", Healthy: true, LatencyMS: 38},
+				{Name: "de-dead", Healthy: false},
+			},
+		},
+	}
+
+	var modeSet string
+	rs := newRoutesScreen(nil, nil)
+	rs.SetPhase3Handlers(func(m string) error {
+		modeSet = m
+		return nil
+	}, nil, nil, nil, nil, nil)
+	_, _ = rs.Update(routesMsg{routes: routes})
+	_, _ = rs.Update(statusMsg{snap: stats})
+	_, _ = rs.Update(probeMsg{probe: daemon.ProbeOverview{Outbounds: lat}})
+
+	// Render Table mode and click [V] Diagram pill
+	tbuf := buffer.NewBuffer(140, 32)
+	rs.View(&tea.Frame{Buffer: tbuf})
+	if rs.tableDiagramBtn.IsEmpty() {
+		t.Fatalf("expected clickable Diagram button in table header")
+	}
+	_, _ = rs.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: rs.tableDiagramBtn.X + 1, Y: rs.tableDiagramBtn.Y,
+		Button: input.MouseLeft, Action: input.MousePress,
+	}})
+	if !rs.diagramMode {
+		t.Fatalf("expected clicking [V] Diagram pill to switch to diagramMode")
+	}
+
+	// Render Diagram mode at 140x32
+	dbuf := buffer.NewBuffer(140, 32)
+	rs.View(&tea.Frame{Buffer: dbuf})
+	txt := renderRectText(dbuf, 140, 32)
+	t.Logf("\n%s", txt)
+
+	for _, want := range []string{"ROUTING RULES", "PROXY GROUPS", "OUTBOUNDS", "Catch-All (Default)", "url-test", "38ms"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected diagram output to contain %q\n%s", want, txt)
+		}
+	}
+
+	// Click [M] MODE pill in diagram toolbar
+	_, _ = rs.Update(tea.MouseMsg{Mouse: input.Mouse{
+		X: rs.diagButtons[0].rect.X + 1, Y: rs.diagButtons[0].rect.Y,
+		Button: input.MouseLeft, Action: input.MousePress,
+	}})
+	if modeSet != trectacore.ModeGlobal {
+		t.Fatalf("expected clicking mode pill to cycle to global, got %q", modeSet)
 	}
 }

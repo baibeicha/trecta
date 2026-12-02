@@ -251,6 +251,7 @@ func runStart(args []string) error {
 	app, err := buildDaemonApp(flags,
 		flecta.Set("flecta.goatui.title", "trecta"),
 		flecta.Set("flecta.goatui.mode", fgui.ModeApp),
+		flecta.Set("flecta.goatui.fps", 60),
 		flecta.Of(tui.NewDirectDashboard),
 	)
 	if err != nil {

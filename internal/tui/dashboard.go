@@ -39,8 +39,10 @@ type Dashboard struct {
 	settings *settingsScreen
 	share    *shareScreen
 
-	mu  sync.Mutex
-	app *goatui.App
+	mu          sync.Mutex
+	app         *goatui.App
+	diagSaveMu  sync.Mutex
+	diagSaveSeq uint64
 }
 
 // NewDashboard constructs a Dashboard backed by source and sender.
@@ -235,9 +237,25 @@ func (d *Dashboard) saveDiagramSync(layout map[string]config.DiagramNodePos) err
 	if d.source == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	return d.source.SaveDiagram(ctx, layout)
+	cp := cloneDiagramLayoutMap(layout)
+	d.diagSaveMu.Lock()
+	d.diagSaveSeq++
+	seq := d.diagSaveSeq
+	d.diagSaveMu.Unlock()
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		d.diagSaveMu.Lock()
+		latest := d.diagSaveSeq == seq
+		d.diagSaveMu.Unlock()
+		if !latest {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.source.SaveDiagram(ctx, cp)
+	}()
+	return nil
 }
 
 func (d *Dashboard) triggerLeakCheckAsync() {
