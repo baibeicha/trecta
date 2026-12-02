@@ -180,9 +180,9 @@ func (d *Dashboard) RegisterTabs(app *goatui.App) {
 	d.app = app
 	d.mu.Unlock()
 
-	app.AddTabScreen(TabTraffic, "Traffic", d.traffic)
-	app.AddTabScreen(TabRoutes, "Routes & Pools", d.routes)
-	app.AddTabScreen(TabSettings, "Settings", d.settings)
+	app.AddTabScreen(TabTraffic, "Traffic", d.wrapTab(d.traffic))
+	app.AddTabScreen(TabRoutes, "Routes & Pools", d.wrapTab(d.routes))
+	app.AddTabScreen(TabSettings, "Settings", d.wrapTab(d.settings))
 
 	app.SetStatus("trecta", d.source.Label())
 	app.OnKeyRune('/', func() {
@@ -191,6 +191,78 @@ func (d *Dashboard) RegisterTabs(app *goatui.App) {
 	app.OnKey(input.KeyF2, func() {
 		d.OpenOmnibar()
 	})
+}
+
+func (d *Dashboard) dispatchDataMsg(msg tea.Msg) bool {
+	switch msg.(type) {
+	case trafficEventMsg, trafficSnapshotMsg, clearTrafficMsg, routesMsg, settingsMsg, statusMsg:
+		if d.traffic != nil {
+			updated, _ := d.traffic.Update(msg)
+			if ts, ok := updated.(*trafficScreen); ok {
+				d.traffic = ts
+			}
+		}
+		if d.routes != nil {
+			updated, _ := d.routes.Update(msg)
+			if rs, ok := updated.(*routesScreen); ok {
+				d.routes = rs
+			}
+		}
+		if d.settings != nil {
+			updated, _ := d.settings.Update(msg)
+			if ss, ok := updated.(*settingsScreen); ok {
+				d.settings = ss
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+type tabRouterScreen struct {
+	window.BaseScreen
+	inner     window.Screen
+	dispatch  func(tea.Msg) bool
+}
+
+func (d *Dashboard) wrapTab(inner window.Screen) window.Screen {
+	return &tabRouterScreen{
+		inner:    inner,
+		dispatch: d.dispatchDataMsg,
+	}
+}
+
+func (w *tabRouterScreen) Init() tea.Cmd {
+	if w.inner != nil {
+		return w.inner.Init()
+	}
+	return nil
+}
+
+func (w *tabRouterScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
+	if w.dispatch != nil && w.dispatch(msg) {
+		return w, nil
+	}
+	if w.inner != nil {
+		var cmd tea.Cmd
+		w.inner, cmd = w.inner.Update(msg)
+		return w, cmd
+	}
+	return w, nil
+}
+
+func (w *tabRouterScreen) View(f *tea.Frame) {
+	if w.inner != nil {
+		w.inner.View(f)
+	}
+}
+
+func (w *tabRouterScreen) ConsumesKey(k input.Key) bool {
+	if kc, ok := w.inner.(interface{ ConsumesKey(input.Key) bool }); ok {
+		return kc.ConsumesKey(k)
+	}
+	return false
 }
 
 // Init implements flecta lifecycle initialization by starting the DataSource.
@@ -418,7 +490,7 @@ func (d *Dashboard) OpenOmnibar() {
 		},
 	}
 
-	app.CustomModal(newOmnibarModal(items, app.ActiveTab()))
+	app.CustomModal(newOmnibarModal(items, app.ActiveTab(), d.dispatchDataMsg))
 }
 
 func (d *Dashboard) toggleSysProxyCmd(app *goatui.App, enable bool) tea.Cmd {

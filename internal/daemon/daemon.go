@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/baibeicha/flecta/events"
@@ -105,6 +106,7 @@ type Daemon struct {
 
 	mu            sync.Mutex
 	cfg           *trectacore.Config
+	configVer     atomic.Uint64
 	listeners     []net.Listener
 	tunRunner     *tun.Runner
 	sysProxyOwned bool
@@ -216,6 +218,10 @@ func (d *Daemon) Config() *trectacore.Config {
 	return d.cfg
 }
 
+// ConfigVersion returns a monotonically increasing revision bumped whenever
+// active config, routes, settings, listeners, SysProxy, or TUN state changes.
+func (d *Daemon) ConfigVersion() uint64 { return d.configVer.Load() }
+
 // RoutesInfo returns a snapshot of active routes, SSRF policy, and outbounds.
 func (d *Daemon) RoutesInfo() RoutesSnapshot {
 	d.mu.Lock()
@@ -279,6 +285,7 @@ func (d *Daemon) ToggleSysProxy(enable bool) (bool, error) {
 		d.sysProxyOwned = false
 		d.mu.Unlock()
 	}
+	d.configVer.Add(1)
 	st, err := d.sysMgr.Status()
 	if err != nil {
 		return enable, nil
@@ -722,6 +729,7 @@ func (d *Daemon) ReloadConfig(cfg *trectacore.Config) error {
 	d.mu.Lock()
 	d.cfg = cfg
 	d.mu.Unlock()
+	d.configVer.Add(1)
 	d.log.Info("trecta config reloaded", "routes", len(cfg.Routes), "outbounds", len(cfg.Outbounds))
 	return nil
 }
@@ -851,6 +859,7 @@ func (d *Daemon) rebindListeners(newAddrs []string) error {
 	d.listeners = newListeners
 	d.listenAddrs = append([]string(nil), newAddrs...)
 	d.mu.Unlock()
+	d.configVer.Add(1)
 
 	for _, oldLn := range oldListeners {
 		_ = oldLn.Close()
@@ -893,6 +902,7 @@ func (d *Daemon) startTUN(cfg *trectacore.Config) error {
 	d.mu.Lock()
 	d.tunRunner = runner
 	d.mu.Unlock()
+	d.configVer.Add(1)
 	d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr, "exclude_cidrs", excludeCIDRs)
 	return nil
 }
@@ -903,6 +913,7 @@ func (d *Daemon) stopTUN() error {
 	d.tunRunner = nil
 	d.mu.Unlock()
 	d.engine.SetBypassIfIndex(0)
+	d.configVer.Add(1)
 	if tunRunner != nil {
 		return tunRunner.Close()
 	}
@@ -1181,6 +1192,7 @@ func (d *Daemon) Routes(r *web.Router) {
 			d.sysProxyOwned = false
 			d.mu.Unlock()
 		}
+		d.configVer.Add(1)
 		st, _ := d.sysMgr.Status()
 		return map[string]any{
 			"enabled": st.Enabled,

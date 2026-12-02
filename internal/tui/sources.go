@@ -80,16 +80,36 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 		defer s.wg.Done()
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
+		var (
+			havePrev bool
+			lastSnap trectacore.StatsSnapshot
+			lastVer  uint64
+		)
+		if s.daemon != nil {
+			lastSnap = s.daemon.Snapshot()
+			lastVer = s.daemon.ConfigVersion()
+			havePrev = true
+		}
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if sender != nil && s.daemon != nil {
-					sender.Send(statusMsg{snap: s.daemon.Snapshot()})
+				if sender == nil || s.daemon == nil {
+					continue
+				}
+				snap := s.daemon.Snapshot()
+				ver := s.daemon.ConfigVersion()
+				if !havePrev || snap != lastSnap {
+					sender.Send(statusMsg{snap: snap})
+					lastSnap = snap
+				}
+				if !havePrev || ver != lastVer {
 					sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
 					sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
+					lastVer = ver
 				}
+				havePrev = true
 			}
 		}
 	}()
@@ -180,9 +200,14 @@ type RemoteSource struct {
 	client     *http.Client
 	streamCli  *http.Client
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	mu              sync.Mutex
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	haveStatus      bool
+	lastStatus      trectacore.StatsSnapshot
+	lastStatusErr   string
+	lastRoutesRaw   []byte
+	lastSettingsRaw []byte
 }
 
 // NewRemoteSource constructs a remote Control API DataSource.
@@ -190,9 +215,14 @@ func NewRemoteSource(controlURL string) *RemoteSource {
 	if controlURL == "" {
 		controlURL = "http://127.0.0.1:9091"
 	}
+	tr := &http.Transport{
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+	}
 	return &RemoteSource{
 		controlURL: strings.TrimRight(controlURL, "/"),
-		client:     &http.Client{Timeout: 1500 * time.Millisecond},
+		client:     &http.Client{Timeout: 1500 * time.Millisecond, Transport: tr},
 		streamCli:  &http.Client{},
 	}
 }
@@ -265,24 +295,62 @@ func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Send
 
 	var snap trectacore.StatsSnapshot
 	if err := s.getJSON(reqCtx, "/api/v1/status", &snap); err != nil {
-		sender.Send(statusMsg{err: err.Error()})
+		errMsg := err.Error()
+		s.mu.Lock()
+		changed := !s.haveStatus || s.lastStatusErr != errMsg
+		s.lastStatusErr = errMsg
+		s.haveStatus = true
+		s.mu.Unlock()
+		if changed {
+			sender.Send(statusMsg{err: errMsg})
+		}
 		return
 	}
-	sender.Send(statusMsg{snap: snap})
+	s.mu.Lock()
+	statusChanged := !s.haveStatus || s.lastStatusErr != "" || snap != s.lastStatus
+	s.lastStatus = snap
+	s.lastStatusErr = ""
+	s.haveStatus = true
+	s.mu.Unlock()
+	if statusChanged {
+		sender.Send(statusMsg{snap: snap})
+	}
 
-	var routes daemon.RoutesSnapshot
-	if err := s.getJSON(reqCtx, "/api/v1/routes", &routes); err != nil {
+	routesRaw, err := s.getBytes(reqCtx, "/api/v1/routes")
+	if err != nil {
 		sender.Send(routesMsg{err: err.Error()})
 		return
 	}
-	sender.Send(routesMsg{routes: routes})
+	s.mu.Lock()
+	routesChanged := !bytes.Equal(routesRaw, s.lastRoutesRaw)
+	if routesChanged {
+		s.lastRoutesRaw = append(s.lastRoutesRaw[:0], routesRaw...)
+	}
+	s.mu.Unlock()
+	if routesChanged {
+		var routes daemon.RoutesSnapshot
+		if err := json.Unmarshal(routesRaw, &routes); err == nil {
+			sender.Send(routesMsg{routes: routes})
+		}
+	}
 
-	var settings daemon.SettingsSnapshot
-	if err := s.getJSON(reqCtx, "/api/v1/settings", &settings); err != nil {
+	settingsRaw, err := s.getBytes(reqCtx, "/api/v1/settings")
+	if err != nil {
 		sender.Send(settingsMsg{err: err.Error()})
 		return
 	}
-	sender.Send(settingsMsg{settings: settings})
+	s.mu.Lock()
+	settingsChanged := !bytes.Equal(settingsRaw, s.lastSettingsRaw)
+	if settingsChanged {
+		s.lastSettingsRaw = append(s.lastSettingsRaw[:0], settingsRaw...)
+	}
+	s.mu.Unlock()
+	if settingsChanged {
+		var settings daemon.SettingsSnapshot
+		if err := json.Unmarshal(settingsRaw, &settings); err == nil {
+			sender.Send(settingsMsg{settings: settings})
+		}
+	}
 }
 
 func (s *RemoteSource) Reload(ctx context.Context) error {
@@ -423,18 +491,26 @@ func (s *RemoteSource) consumeSSE(ctx context.Context, sender fgui.Sender) error
 	return scanner.Err()
 }
 
-func (s *RemoteSource) getJSON(ctx context.Context, path string, dst any) error {
+func (s *RemoteSource) getBytes(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.controlURL+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(dst)
+	return io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+}
+
+func (s *RemoteSource) getJSON(ctx context.Context, path string, dst any) error {
+	raw, err := s.getBytes(ctx, path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, dst)
 }

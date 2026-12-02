@@ -340,4 +340,7 @@ func TestDaemonSettingsAPIAndSave(t *testing.T) {
 	if !strings.Contains(ovText, `"blocked"`) || !strings.Contains(ovText, `"replay"`) {
 		t.Fatalf("expected persisted settings in override json, got:\n%s", ovText)
 	}
+	if d.ConfigVersion() < 1 {
+		t.Fatalf("expected ConfigVersion incremented after live settings update, got %d", d.ConfigVersion())
+	}
 }
