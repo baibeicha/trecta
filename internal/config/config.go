@@ -17,9 +17,16 @@ import (
 	"github.com/baibeicha/trectacore"
 )
 
+// DiagramNodePos persists a node card position on the visual routing canvas.
+type DiagramNodePos struct {
+	X int `json:"x"`
+	Y int `json:"y"`
+}
+
 // RoutesOverride persists non-secret runtime route, SSRF, and custom outbound
 // edits made in the TUI or Control API without modifying user YAML comments or .env placeholders.
 type RoutesOverride struct {
+	Mode            string                          `json:"mode,omitempty"`
 	DefaultOutbound string                          `json:"default_outbound,omitempty"`
 	SSRF            *trectacore.SSRFConfig          `json:"ssrf,omitempty"`
 	Routes          []trectacore.RouteConfig        `json:"routes,omitempty"`
@@ -29,13 +36,14 @@ type RoutesOverride struct {
 	VCR             *trectacore.VCRConfig           `json:"vcr,omitempty"`
 	TUN             *trectacore.TUNConfig           `json:"tun,omitempty"`
 	SysProxy        *trectacore.SysProxyConfig      `json:"sysproxy,omitempty"`
+	LatencyTest     *trectacore.LatencyConfig       `json:"latency_test,omitempty"`
+	Subscriptions   []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
+	Diagram         map[string]DiagramNodePos       `json:"diagram,omitempty"`
 	ChaosDisabled   *bool                           `json:"chaos_disabled,omitempty"`
 	DialTimeout     *time.Duration                  `json:"dial_timeout,omitempty"`
 	IdleTimeout     *time.Duration                  `json:"idle_timeout,omitempty"`
 	RingBufferSize  *int                            `json:"ring_buffer_size,omitempty"`
 	Listeners       []trectacore.ListenerConfig     `json:"listeners,omitempty"`
-	LatencyTest     *trectacore.LatencyConfig       `json:"latency_test,omitempty"`
-	Subscriptions   []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
 }
 
 // OverridePath returns the sidecar routes override path for configPath.
@@ -151,6 +159,9 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 	if err := json.Unmarshal(data, &ov); err != nil {
 		return fmt.Errorf("config: parse override %q: %w", ovPath, err)
 	}
+	if ov.Mode != "" {
+		cfg.Mode = ov.Mode
+	}
 	if ov.DefaultOutbound != "" {
 		cfg.DefaultOutbound = ov.DefaultOutbound
 	}
@@ -228,6 +239,20 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 		cfg.Subscriptions = ov.Subscriptions
 	}
 	return nil
+}
+
+// LoadDiagramLayout reads any saved diagram card coordinates from the sidecar override file.
+func LoadDiagramLayout(configPath string) map[string]DiagramNodePos {
+	ovPath := OverridePath(configPath)
+	data, err := os.ReadFile(ovPath)
+	if err != nil {
+		return nil
+	}
+	var ov RoutesOverride
+	if err := json.Unmarshal(data, &ov); err != nil {
+		return nil
+	}
+	return ov.Diagram
 }
 
 // FlectaOptions returns flecta.New options so flecta modules (flecta.http,

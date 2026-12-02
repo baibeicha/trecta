@@ -19,9 +19,12 @@ import (
 	"github.com/baibeicha/flecta"
 	"github.com/baibeicha/flecta/events"
 	"github.com/baibeicha/flecta/web"
+	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
 )
 
 func TestDaemonFlectaLifecycleAndControlAPI(t *testing.T) {
@@ -544,5 +547,268 @@ func TestDaemonProbeBenchmarkAndSubscriptions(t *testing.T) {
 	}
 	if len(rSnap.Outbounds) < 3 {
 		t.Fatalf("expected merged subscription outbounds in routes snapshot, got %+v", rSnap.Outbounds)
+	}
+}
+
+func TestDaemonPhase3ControlPlane(t *testing.T) {
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/generate_204":
+			w.WriteHeader(http.StatusNoContent)
+		case "/geo":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"status":"success","country":"Germany","countryCode":"DE","query":"203.0.113.55","isp":"TestISP"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer probeSrv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "trecta.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`trecta:
+  mode: rule
+  default_outbound: auto-group
+  outbounds:
+    - name: direct
+      type: direct
+    - name: blocked
+      type: block
+    - name: auto-group
+      type: pool
+      pool:
+        strategy: select
+        selected: direct
+        members:
+          - direct
+          - blocked
+`), 0o600); err != nil {
+		t.Fatalf("write trecta.yaml: %v", err)
+	}
+
+	cfg := trectacore.DefaultConfig()
+	cfg.Mode = trectacore.ModeRule
+	cfg.Listeners = []trectacore.ListenerConfig{{Name: "proxy", Type: "mixed", Listen: "127.0.0.1:0"}}
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.LatencyTest = trectacore.LatencyConfig{
+		URL:     probeSrv.URL + "/generate_204",
+		GeoURL:  probeSrv.URL + "/geo",
+		Timeout: 3 * time.Second,
+	}
+	cfg.Outbounds = append(cfg.Outbounds,
+		trectacore.OutboundConfig{Name: "blocked", Type: "block"},
+		trectacore.OutboundConfig{
+			Name: "auto-group",
+			Type: "pool",
+			Pool: &trectacore.PoolConfig{
+				Strategy: "select",
+				Selected: "direct",
+				Members:  []string{"direct", "blocked"},
+			},
+		},
+	)
+	cfg.DefaultOutbound = "auto-group"
+	cfg.Routes = []trectacore.RouteConfig{
+		{
+			Match:    trectacore.MatchRule{DomainSuffix: []string{".blocked.test"}},
+			Outbound: "blocked",
+		},
+	}
+
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			ConfigPath: cfgPath,
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() {
+		_ = app.Close(context.Background())
+	}()
+
+	d, err := app.Container().Resolve[*Daemon]()
+	if err != nil {
+		t.Fatalf("Resolve Daemon: %v", err)
+	}
+	srv, err := app.Container().Resolve[*web.Server]()
+	if err != nil {
+		t.Fatalf("Resolve web.Server: %v", err)
+	}
+	baseURL := "http://" + srv.Addr()
+
+	// 1. GET /api/v1/mode and PUT /api/v1/mode + persistence
+	modeResp, err := http.Get(baseURL + "/api/v1/mode")
+	if err != nil {
+		t.Fatalf("GET /api/v1/mode: %v", err)
+	}
+	defer modeResp.Body.Close()
+	if modeResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/mode status = %d", modeResp.StatusCode)
+	}
+	var modeBody map[string]string
+	if err := json.NewDecoder(modeResp.Body).Decode(&modeBody); err != nil {
+		t.Fatalf("decode mode: %v", err)
+	}
+	if modeBody["mode"] != trectacore.ModeRule {
+		t.Fatalf("expected mode=rule, got %v", modeBody)
+	}
+
+	putModeReq, _ := http.NewRequest(http.MethodPut, baseURL+"/api/v1/mode", strings.NewReader(`{"mode":"global"}`))
+	putModeReq.Header.Set("Content-Type", "application/json")
+	putModeResp, err := http.DefaultClient.Do(putModeReq)
+	if err != nil {
+		t.Fatalf("PUT /api/v1/mode: %v", err)
+	}
+	defer putModeResp.Body.Close()
+	if putModeResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(putModeResp.Body)
+		t.Fatalf("PUT /api/v1/mode status = %d: %s", putModeResp.StatusCode, string(raw))
+	}
+	if got := d.SettingsInfo().Mode; got != trectacore.ModeGlobal {
+		t.Fatalf("expected SettingsInfo().Mode=global, got %q", got)
+	}
+	if got := d.RoutesInfo().Mode; got != trectacore.ModeGlobal {
+		t.Fatalf("expected RoutesInfo().Mode=global, got %q", got)
+	}
+
+	// 2. PUT /api/v1/diagram + persistence (and ensure it doesn't clobber mode)
+	putDiagReq, _ := http.NewRequest(http.MethodPut, baseURL+"/api/v1/diagram", strings.NewReader(`{"auto-group":{"x":12,"y":34}}`))
+	putDiagReq.Header.Set("Content-Type", "application/json")
+	putDiagResp, err := http.DefaultClient.Do(putDiagReq)
+	if err != nil {
+		t.Fatalf("PUT /api/v1/diagram: %v", err)
+	}
+	defer putDiagResp.Body.Close()
+	if putDiagResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(putDiagResp.Body)
+		t.Fatalf("PUT /api/v1/diagram status = %d: %s", putDiagResp.StatusCode, string(raw))
+	}
+	if pos, ok := d.RoutesInfo().Diagram["auto-group"]; !ok || pos.X != 12 || pos.Y != 34 {
+		t.Fatalf("expected diagram node auto-group at (12,34), got %+v", d.RoutesInfo().Diagram)
+	}
+	loadedDiag := config.LoadDiagramLayout(cfgPath)
+	if pos, ok := loadedDiag["auto-group"]; !ok || pos.X != 12 || pos.Y != 34 {
+		t.Fatalf("expected persisted diagram layout (12,34), got %+v", loadedDiag)
+	}
+
+	// 3. POST /api/v1/groups/{name}/select + persistence
+	selResp, err := http.Post(baseURL+"/api/v1/groups/auto-group/select", "application/json", strings.NewReader(`{"selected":"blocked"}`))
+	if err != nil {
+		t.Fatalf("POST /api/v1/groups/auto-group/select: %v", err)
+	}
+	defer selResp.Body.Close()
+	if selResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(selResp.Body)
+		t.Fatalf("POST /api/v1/groups/auto-group/select status = %d: %s", selResp.StatusCode, string(raw))
+	}
+	gs := d.RoutesInfo().GroupStatuses
+	if st, ok := gs["auto-group"]; !ok || st.Selected != "blocked" {
+		t.Fatalf("expected auto-group selected=blocked, got %+v", gs)
+	}
+
+	ovBytes, err := os.ReadFile(config.OverridePath(cfgPath))
+	if err != nil {
+		t.Fatalf("read override file: %v", err)
+	}
+	ovText := string(ovBytes)
+	if !strings.Contains(ovText, `"mode": "global"`) && !strings.Contains(ovText, `"mode":"global"`) {
+		t.Fatalf("expected persisted mode global in override:\n%s", ovText)
+	}
+	if !strings.Contains(ovText, `"selected": "blocked"`) && !strings.Contains(ovText, `"selected":"blocked"`) {
+		t.Fatalf("expected persisted selected blocked in override:\n%s", ovText)
+	}
+	if !strings.Contains(ovText, `"auto-group"`) {
+		t.Fatalf("expected persisted diagram in override:\n%s", ovText)
+	}
+
+	// Switch back to rule mode for ExplainRoute test.
+	if err := d.SetMode(trectacore.ModeRule); err != nil {
+		t.Fatalf("SetMode(rule): %v", err)
+	}
+
+	// 4. POST /api/v1/routes/explain
+	expInput, _ := json.Marshal(router.Input{
+		Host:     "foo.blocked.test",
+		Port:     443,
+		Protocol: "https",
+		Network:  "tcp",
+	})
+	expResp, err := http.Post(baseURL+"/api/v1/routes/explain", "application/json", bytes.NewReader(expInput))
+	if err != nil {
+		t.Fatalf("POST /api/v1/routes/explain: %v", err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(expResp.Body)
+		t.Fatalf("POST /api/v1/routes/explain status = %d: %s", expResp.StatusCode, string(raw))
+	}
+	var exp trectacore.RouteExplanation
+	if err := json.NewDecoder(expResp.Body).Decode(&exp); err != nil {
+		t.Fatalf("decode explain: %v", err)
+	}
+	if exp.TargetOutbound != "blocked" || exp.MatchedRuleIndex != 0 {
+		t.Fatalf("expected target=blocked matched_rule_index=0, got %+v", exp)
+	}
+
+	// 5. POST /api/v1/groups/{name}/test
+	testResp, err := http.Post(baseURL+"/api/v1/groups/auto-group/test", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/v1/groups/auto-group/test: %v", err)
+	}
+	defer testResp.Body.Close()
+	if testResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(testResp.Body)
+		t.Fatalf("POST /api/v1/groups/auto-group/test status = %d: %s", testResp.StatusCode, string(raw))
+	}
+	var bench trectacore.GroupBenchmarkResult
+	if err := json.NewDecoder(testResp.Body).Decode(&bench); err != nil {
+		t.Fatalf("decode group test: %v", err)
+	}
+	if bench.Group != "auto-group" || len(bench.Results) == 0 {
+		t.Fatalf("unexpected group benchmark result: %+v", bench)
+	}
+
+	// 6. POST /api/v1/probe/leak
+	leakResp, err := http.Post(baseURL+"/api/v1/probe/leak", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/v1/probe/leak: %v", err)
+	}
+	defer leakResp.Body.Close()
+	if leakResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(leakResp.Body)
+		t.Fatalf("POST /api/v1/probe/leak status = %d: %s", leakResp.StatusCode, string(raw))
+	}
+	var leak trectacore.LeakCheckResult
+	if err := json.NewDecoder(leakResp.Body).Decode(&leak); err != nil {
+		t.Fatalf("decode leak check: %v", err)
+	}
+	if leak.CheckedAt.IsZero() {
+		t.Fatalf("expected non-zero CheckedAt in leak check: %+v", leak)
+	}
+
+	// 7. GET /api/v1/processes
+	procResp, err := http.Get(baseURL + "/api/v1/processes")
+	if err != nil {
+		t.Fatalf("GET /api/v1/processes: %v", err)
+	}
+	defer procResp.Body.Close()
+	if procResp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(procResp.Body)
+		t.Fatalf("GET /api/v1/processes status = %d: %s", procResp.StatusCode, string(raw))
+	}
+	var procs []process.Info
+	if err := json.NewDecoder(procResp.Body).Decode(&procs); err != nil {
+		t.Fatalf("decode processes: %v", err)
+	}
+	if len(procs) == 0 {
+		t.Fatalf("expected at least 1 running process, got 0")
 	}
 }

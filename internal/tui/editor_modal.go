@@ -14,6 +14,7 @@ import (
 	"github.com/baibeicha/goatui/pkg/window"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/pipeline"
 )
 
 type fieldKind uint8
@@ -38,15 +39,19 @@ type formField struct {
 type formModal struct {
 	window.BaseScreen
 
-	title    string
-	fields   []formField
-	focused  int
-	scroll   int
-	errText  string
-	onSubmit func(vals map[string]formField) error
-	applyBox buffer.Rect
-	cancelBx buffer.Rect
-	fieldY   []int
+	title         string
+	fields        []formField
+	focused       int
+	scroll        int
+	errText       string
+	onSubmit      func(vals map[string]formField) error
+	onFieldChange func(changedKey string, fields []formField)
+	extraBtnLabel string
+	extraBtnBox   buffer.Rect
+	onExtraAction func(m *formModal) tea.Cmd
+	applyBox      buffer.Rect
+	cancelBx      buffer.Rect
+	fieldY        []int
 }
 
 func newFormModal(title string, fields []formField, onSubmit func(vals map[string]formField) error) *formModal {
@@ -103,6 +108,12 @@ func (m *formModal) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		if msg.Key.Type == input.KeyRune && msg.Key.HasCtrl() && msg.Key.Rune == 's' {
 			return m.submit()
 		}
+		if msg.Key.Type == input.KeyRune && msg.Key.HasCtrl() && msg.Key.Rune == 'p' && m.onExtraAction != nil {
+			if cmd := m.onExtraAction(m); cmd != nil {
+				return m, cmd
+			}
+			return m, nil
+		}
 
 		if m.focused < 0 || m.focused >= len(m.fields) {
 			return m, nil
@@ -120,11 +131,17 @@ func (m *formModal) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if idx < 0 {
 					idx = 0
 				}
+				changed := false
 				switch {
 				case msg.Key.Type == input.KeyLeft || (msg.Key.Type == input.KeyRune && msg.Key.Rune == 'h'):
 					f.value = f.options[(idx-1+len(f.options))%len(f.options)]
+					changed = true
 				case msg.Key.Type == input.KeyRight || msg.Key.Type == input.KeySpace || (msg.Key.Type == input.KeyRune && (msg.Key.Rune == ' ' || msg.Key.Rune == 'l')):
 					f.value = f.options[(idx+1)%len(f.options)]
+					changed = true
+				}
+				if changed && m.onFieldChange != nil {
+					m.onFieldChange(f.key, m.fields)
 				}
 			}
 		case fieldText:
@@ -139,6 +156,12 @@ func (m *formModal) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			if !m.cancelBx.IsEmpty() && m.cancelBx.Contains(msg.X, msg.Y) {
 				return m, window.CloseModal
 			}
+			if !m.extraBtnBox.IsEmpty() && m.extraBtnBox.Contains(msg.X, msg.Y) && m.onExtraAction != nil {
+				if cmd := m.onExtraAction(m); cmd != nil {
+					return m, cmd
+				}
+				return m, nil
+			}
 			for i, fy := range m.fieldY {
 				if msg.Y == fy {
 					m.focused = i
@@ -150,6 +173,9 @@ func (m *formModal) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 						if len(opts) > 0 {
 							idx := slices.Index(opts, m.fields[i].value)
 							m.fields[i].value = opts[(idx+1)%len(opts)]
+							if m.onFieldChange != nil {
+								m.onFieldChange(m.fields[i].key, m.fields)
+							}
 						}
 					case fieldText:
 						m.fields[i].cursor = len([]rune(m.fields[i].value))
@@ -352,6 +378,14 @@ func (m *formModal) View(f *tea.Frame) {
 		m.cancelBx = buffer.NewRect(inner.X+4+len(applyText), btnY, len(cancelText), 1)
 		f.Buffer.SetString(m.applyBox.X, btnY, applyText, cell.ColorHex("#00FFAA"), cell.Color256(236), cell.AttrBold)
 		f.Buffer.SetString(m.cancelBx.X, btnY, cancelText, cell.ColorHex("#FFB86C"), cell.Color256(236), 0)
+		m.extraBtnBox = buffer.Rect{}
+		if m.extraBtnLabel != "" {
+			extraX := m.cancelBx.Right() + 2
+			if extraX+len(m.extraBtnLabel) <= inner.Right() {
+				m.extraBtnBox = buffer.NewRect(extraX, btnY, len(m.extraBtnLabel), 1)
+				f.Buffer.SetString(m.extraBtnBox.X, btnY, m.extraBtnLabel, cell.ColorHex("#00D2FF"), cell.Color256(236), cell.AttrBold)
+			}
+		}
 	}
 
 	hintY := inner.Bottom() - 1
@@ -405,7 +439,103 @@ func newSSRFEditModal(snap daemon.RoutesSnapshot, onSave func(daemon.RoutesSnaps
 	})
 }
 
+type routePreset struct {
+	name         string
+	exactDomains []string
+	domainSuffix []string
+}
+
+var routePresets = []routePreset{
+	{name: "custom"},
+	{
+		name: "AI (OpenAI/Claude/Gemini)",
+		domainSuffix: []string{
+			".openai.com", ".chatgpt.com", ".oaistatic.com", ".oaiusercontent.com",
+			".anthropic.com", ".claude.ai",
+			".gemini.google.com", ".generativelanguage.googleapis.com", ".aistudio.google.com",
+			".perplexity.ai", ".x.ai", ".grok.com",
+		},
+	},
+	{
+		name: "YouTube / Streaming",
+		domainSuffix: []string{
+			".youtube.com", ".youtu.be", ".ytimg.com", ".googlevideo.com",
+			".netflix.com", ".nflxvideo.net", ".twitch.tv", ".ttvnw.net",
+			".spotify.com", ".scdn.co",
+		},
+	},
+	{
+		name: "Telegram / Discord",
+		domainSuffix: []string{
+			".telegram.org", ".t.me", ".telegra.ph", ".tdesktop.com",
+			".discord.com", ".discord.gg", ".discordapp.com", ".discordapp.net",
+		},
+	},
+	{
+		name: "GitHub / Dev",
+		domainSuffix: []string{
+			".github.com", ".githubusercontent.com", ".githubassets.com",
+			".gitlab.com", ".npmjs.org", ".pkg.go.dev", ".pypi.org",
+			".crates.io", ".docker.io", ".stackoverflow.com",
+		},
+	},
+	{
+		name:         "LAN / Local Bypass",
+		exactDomains: []string{"localhost"},
+		domainSuffix: []string{".local", ".lan", ".internal", ".home.arpa"},
+	},
+}
+
+func routePresetNames() []string {
+	names := make([]string, len(routePresets))
+	for i, p := range routePresets {
+		names[i] = p.name
+	}
+	return names
+}
+
+func findRoutePreset(name string) (routePreset, bool) {
+	for _, p := range routePresets {
+		if p.name == name {
+			return p, true
+		}
+	}
+	return routePreset{}, false
+}
+
+func isPresetDomainsValue(val string, exact bool) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	for _, p := range routePresets {
+		if p.name == "custom" {
+			continue
+		}
+		var target string
+		if exact {
+			target = strings.Join(p.exactDomains, ", ")
+		} else {
+			target = strings.Join(p.domainSuffix, ", ")
+		}
+		if trimmed == target {
+			return true
+		}
+	}
+	return false
+}
+
 func newRouteEditModal(isNew bool, r trectacore.RouteConfig, outboundChoices []string, onSave func(trectacore.RouteConfig) error) *formModal {
+	return newRouteEditModalWithApps(isNew, r, outboundChoices, nil, onSave)
+}
+
+func newRouteEditModalWithApps(
+	isNew bool,
+	r trectacore.RouteConfig,
+	outboundChoices []string,
+	appPickerFn func(current []string, apply func([]string)) window.Modal,
+	onSave func(trectacore.RouteConfig) error,
+) *formModal {
 	title := " Edit Routing Rule "
 	if isNew {
 		title = " Add Routing Rule "
@@ -424,6 +554,7 @@ func newRouteEditModal(isNew bool, r trectacore.RouteConfig, outboundChoices []s
 
 	fields := []formField{
 		{key: "outbound", label: "Outbound", kind: fieldSelect, value: outVal, options: choices},
+		{key: "preset", label: "Preset", kind: fieldSelect, value: "custom", options: routePresetNames()},
 		{key: "process_names", label: "ProcessNames", kind: fieldText, value: strings.Join(r.Match.ProcessNames, ", "), hint: "e.g. chrome.exe, curl.exe"},
 		{key: "subjects", label: "Subjects", kind: fieldText, value: strings.Join(r.Match.Subjects, ", "), hint: "e.g. work, socks"},
 		{key: "exact_domains", label: "ExactDomains", kind: fieldText, value: strings.Join(r.Match.ExactDomains, ", "), hint: "e.g. api.ipify.org"},
@@ -435,7 +566,7 @@ func newRouteEditModal(isNew bool, r trectacore.RouteConfig, outboundChoices []s
 		{key: "headers", label: "Headers", kind: fieldText, value: formatKVMap(r.Match.Headers), hint: "e.g. X-Env=staging"},
 	}
 
-	return newFormModal(title, fields, func(vals map[string]formField) error {
+	modal := newFormModal(title, fields, func(vals map[string]formField) error {
 		ports, err := parseUint16CSV(vals["ports"].value)
 		if err != nil {
 			return err
@@ -449,10 +580,22 @@ func newRouteEditModal(isNew bool, r trectacore.RouteConfig, outboundChoices []s
 		if next.Outbound == "" {
 			return fmt.Errorf("outbound is required")
 		}
+		exactVal := vals["exact_domains"].value
+		suffixVal := vals["domain_suffix"].value
+		if presetName := vals["preset"].value; presetName != "" && presetName != "custom" {
+			if p, ok := findRoutePreset(presetName); ok {
+				if isPresetDomainsValue(exactVal, true) {
+					exactVal = strings.Join(p.exactDomains, ", ")
+				}
+				if isPresetDomainsValue(suffixVal, false) {
+					suffixVal = strings.Join(p.domainSuffix, ", ")
+				}
+			}
+		}
 		next.Match.ProcessNames = splitCSV(vals["process_names"].value)
 		next.Match.Subjects = splitCSV(vals["subjects"].value)
-		next.Match.ExactDomains = splitCSV(vals["exact_domains"].value)
-		next.Match.DomainSuffix = splitCSV(vals["domain_suffix"].value)
+		next.Match.ExactDomains = splitCSV(exactVal)
+		next.Match.DomainSuffix = splitCSV(suffixVal)
 		next.Match.DomainRegex = splitCSV(vals["domain_regex"].value)
 		next.Match.URLRegex = splitCSV(vals["url_regex"].value)
 		next.Match.Ports = ports
@@ -460,6 +603,187 @@ func newRouteEditModal(isNew bool, r trectacore.RouteConfig, outboundChoices []s
 		next.Match.Headers = hdrs
 		return onSave(next)
 	})
+
+	modal.onFieldChange = func(changedKey string, flds []formField) {
+		if changedKey != "preset" {
+			return
+		}
+		var presetVal string
+		for _, f := range flds {
+			if f.key == "preset" {
+				presetVal = f.value
+				break
+			}
+		}
+		if presetVal == "" || presetVal == "custom" {
+			return
+		}
+		p, ok := findRoutePreset(presetVal)
+		if !ok {
+			return
+		}
+		for i := range flds {
+			switch flds[i].key {
+			case "exact_domains":
+				if isPresetDomainsValue(flds[i].value, true) {
+					flds[i].value = strings.Join(p.exactDomains, ", ")
+					flds[i].cursor = len([]rune(flds[i].value))
+				}
+			case "domain_suffix":
+				if isPresetDomainsValue(flds[i].value, false) {
+					flds[i].value = strings.Join(p.domainSuffix, ", ")
+					flds[i].cursor = len([]rune(flds[i].value))
+				}
+			}
+		}
+	}
+
+	if appPickerFn != nil {
+		modal.extraBtnLabel = "[ Pick Apps (Ctrl+P) ]"
+		modal.onExtraAction = func(fm *formModal) tea.Cmd {
+			var current []string
+			for _, f := range fm.fields {
+				if f.key == "process_names" {
+					current = splitCSV(f.value)
+					break
+				}
+			}
+			picker := appPickerFn(current, func(picked []string) {
+				joined := strings.Join(picked, ", ")
+				for i := range fm.fields {
+					if fm.fields[i].key == "process_names" {
+						fm.fields[i].value = joined
+						fm.fields[i].cursor = len([]rune(joined))
+						break
+					}
+				}
+			})
+			if picker == nil {
+				return nil
+			}
+			return window.ShowModal(picker)
+		}
+	}
+
+	return modal
+}
+
+func newQuickRuleFromEventModal(
+	ev pipeline.TrafficEvent,
+	outboundChoices []string,
+	defaultTarget string,
+	onSave func(trectacore.RouteConfig) error,
+) *formModal {
+	const (
+		matchHostExact    = "Host (exact)"
+		matchDomainSuffix = "Domain suffix (*.domain)"
+		matchProcess      = "Process (app.exe)"
+	)
+	matchOptions := []string{matchHostExact, matchDomainSuffix, matchProcess}
+
+	host := strings.TrimSpace(ev.Request.Host)
+	proc := strings.TrimSpace(ev.Request.ProcessName)
+	suffix := domainSuffixFromHost(host)
+
+	defaultMatch := matchHostExact
+	defaultPattern := host
+	if defaultPattern == "" && proc != "" {
+		defaultMatch = matchProcess
+		defaultPattern = proc
+	}
+
+	choices := append([]string(nil), outboundChoices...)
+	if !slices.Contains(choices, "block") {
+		choices = append(choices, "block")
+	}
+	if !slices.Contains(choices, "direct") {
+		choices = append(choices, "direct")
+	}
+	outVal := strings.TrimSpace(defaultTarget)
+	if outVal != "" && !slices.Contains(choices, outVal) {
+		choices = append([]string{outVal}, choices...)
+	}
+	if outVal == "" && len(choices) > 0 {
+		outVal = choices[0]
+	}
+
+	fields := []formField{
+		{key: "match_by", label: "MatchBy", kind: fieldSelect, value: defaultMatch, options: matchOptions},
+		{key: "outbound", label: "Outbound", kind: fieldSelect, value: outVal, options: choices},
+		{key: "pattern", label: "Pattern", kind: fieldText, value: defaultPattern, hint: "domain, .suffix, or process.exe"},
+	}
+
+	modal := newFormModal(" Quick Route / Block Rule ", fields, func(vals map[string]formField) error {
+		pat := strings.TrimSpace(vals["pattern"].value)
+		if pat == "" {
+			return fmt.Errorf("pattern is required")
+		}
+		ob := strings.TrimSpace(vals["outbound"].value)
+		if ob == "" {
+			return fmt.Errorf("outbound is required")
+		}
+		var r trectacore.RouteConfig
+		r.Outbound = ob
+		switch vals["match_by"].value {
+		case matchHostExact:
+			r.Match.ExactDomains = []string{pat}
+		case matchDomainSuffix:
+			if !strings.HasPrefix(pat, ".") && strings.Contains(pat, ".") {
+				pat = "." + pat
+			}
+			r.Match.DomainSuffix = []string{pat}
+		case matchProcess:
+			r.Match.ProcessNames = []string{pat}
+		default:
+			r.Match.ExactDomains = []string{pat}
+		}
+		return onSave(r)
+	})
+
+	modal.onFieldChange = func(changedKey string, flds []formField) {
+		if changedKey != "match_by" {
+			return
+		}
+		var matchBy string
+		for _, f := range flds {
+			if f.key == "match_by" {
+				matchBy = f.value
+				break
+			}
+		}
+		for i := range flds {
+			if flds[i].key != "pattern" {
+				continue
+			}
+			cur := strings.TrimSpace(flds[i].value)
+			if cur == "" || cur == host || cur == suffix || cur == proc {
+				switch matchBy {
+				case matchHostExact:
+					flds[i].value = host
+				case matchDomainSuffix:
+					flds[i].value = suffix
+				case matchProcess:
+					flds[i].value = proc
+				}
+				flds[i].cursor = len([]rune(flds[i].value))
+			}
+			break
+		}
+	}
+
+	return modal
+}
+
+func domainSuffixFromHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) <= 2 {
+		return "." + host
+	}
+	return "." + strings.Join(parts[len(parts)-2:], ".")
 }
 
 func newOutboundEditModal(isNew bool, ob trectacore.OutboundConfig, onSave func(trectacore.OutboundConfig) error) *formModal {

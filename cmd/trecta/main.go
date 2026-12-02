@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
@@ -102,6 +103,11 @@ func main() {
 	case "probe":
 		if err := runProbe(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "probe failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "mode":
+		if err := runMode(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "mode failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "version", "-v", "--version":
@@ -822,6 +828,8 @@ func runProbe(args []string) error {
 	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
 	envPath := fs.String("env", "", "path to .env file")
 	outbound := fs.String("outbound", "", "specific outbound to probe (default = DefaultOutbound)")
+	group := fs.String("group", "", "benchmark all members of a proxy group / pool")
+	leak := fs.Bool("leak", false, "compare direct vs proxy exit IP to detect IP/IPv6 leaks")
 	all := fs.Bool("all", false, "benchmark all configured outbounds")
 	testURL := fs.String("url", "", "override latency test URL")
 	geoURL := fs.String("geo-url", "", "override exit Geo/IP JSON URL")
@@ -844,6 +852,35 @@ func runProbe(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	gURL := *geoURL
+	if gURL == "" {
+		gURL = cfg.LatencyTest.GeoURL
+	}
+
+	if *leak {
+		res := eng.CheckLeaks(ctx)
+		fmt.Printf("Direct Exit: %s (ipv6=%v, err=%s)\n", res.DirectProbe.ExitIP, res.IPv6Direct, res.DirectProbe.Error)
+		fmt.Printf("Proxy Exit:  %s (ipv6=%v, err=%s)\n", res.ProxyProbe.ExitIP, res.IPv6Proxy, res.ProxyProbe.Error)
+		fmt.Printf("Potential IP Leak: %v\n", res.PotentialIPLeak)
+		return nil
+	}
+
+	if *group != "" {
+		res, err := eng.BenchmarkGroup(ctx, *group, *testURL, gURL)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Group: %s  Leader: %s\n", res.Group, res.Leader)
+		for _, r := range res.Results {
+			if r.OK {
+				fmt.Printf("  %-18s %-10s %5d ms  OK\n", r.Outbound, r.Type, r.LatencyMS)
+			} else {
+				fmt.Printf("  %-18s %-10s   ERR     %s\n", r.Outbound, r.Type, r.Error)
+			}
+		}
+		return nil
+	}
+
 	if *all {
 		results := eng.BenchmarkOutbounds(ctx, *testURL)
 		for _, r := range results {
@@ -856,10 +893,6 @@ func runProbe(args []string) error {
 		return nil
 	}
 
-	gURL := *geoURL
-	if gURL == "" {
-		gURL = cfg.LatencyTest.GeoURL
-	}
 	r := eng.ProbeOutbound(ctx, *outbound, *testURL, gURL)
 	if !r.OK {
 		return fmt.Errorf("%s probe failed: %s", r.Outbound, r.Error)
@@ -875,6 +908,61 @@ func runProbe(args []string) error {
 	if r.ISP != "" {
 		fmt.Printf("ISP:      %s\n", r.ISP)
 	}
+	return nil
+}
+
+func runMode(args []string) error {
+	fs := flag.NewFlagSet("mode", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
+	envPath := fs.String("env", "", "path to .env file")
+	adminAddr := fs.String("admin", "127.0.0.1:9091", "Control API address for live update")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	resolved, cfg, err := loadCLIConfig(*cfgPath, *envPath)
+	if err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		m := cfg.Mode
+		if m == "" {
+			m = trectacore.ModeRule
+		}
+		fmt.Println(m)
+		return nil
+	}
+	mode, err := trectacore.NormalizeMode(rest[0])
+	if err != nil {
+		return err
+	}
+	ov := config.RoutesOverride{
+		Mode:            mode,
+		DefaultOutbound: cfg.DefaultOutbound,
+		SSRF:            &cfg.SSRF,
+		Routes:          cfg.Routes,
+		Outbounds:       cfg.Outbounds,
+		DNS:             &cfg.DNS,
+		LatencyTest:     &cfg.LatencyTest,
+		Subscriptions:   cfg.Subscriptions,
+		Diagram:         config.LoadDiagramLayout(resolved),
+	}
+	if err := config.SaveRoutesOverride(resolved, ov); err != nil {
+		return err
+	}
+	// Best-effort live update if daemon is running.
+	if *adminAddr != "" {
+		body, _ := json.Marshal(map[string]string{"mode": mode})
+		req, err := http.NewRequest(http.MethodPut, "http://"+strings.TrimPrefix(*adminAddr, "http://")+"/api/v1/mode", strings.NewReader(string(body)))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/json")
+			cli := &http.Client{Timeout: 800 * time.Millisecond}
+			if resp, err := cli.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}
+	}
+	fmt.Printf("Mode set to %s (saved %s)\n", mode, config.OverridePath(resolved))
 	return nil
 }
 
@@ -895,7 +983,8 @@ Commands:
   share       Generate PAC script, outbound share URIs, full config QR, and table QR
   sub         Manage proxy URL subscriptions (list|add|update|remove)
   import      Import proxy config/URI/subscription from URL or TRECTA://C1 URI
-  probe       Measure proxy latency, exit IP, and country
+  probe       Measure proxy latency, exit IP, group benchmarks (--group), or leaks (--leak)
+  mode        Get or set global routing mode (rule|global|direct)
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 

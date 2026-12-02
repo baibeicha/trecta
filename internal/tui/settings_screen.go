@@ -43,6 +43,7 @@ type settingsScreen struct {
 	onSubUpdate func() error
 	onSaveSubs  func([]trectacore.SubscriptionConfig) error
 	onProbe     func()
+	onSetMode   func(string) error
 
 	snapshot   daemon.SettingsSnapshot
 	hasSnap    bool
@@ -252,6 +253,35 @@ func buildSettingRows() []settingRow {
 				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
 					snap.ChaosDisabled = !snap.ChaosDisabled
 				})
+			},
+		},
+		{
+			id:       "core_routing_mode",
+			category: "CORE",
+			name:     "Routing Mode (rule / global / direct)",
+			value: func(s daemon.SettingsSnapshot) string {
+				m := strings.ToUpper(strings.TrimSpace(s.Mode))
+				if m == "" {
+					return "RULE"
+				}
+				return m
+			},
+			badgeColor: func(s daemon.SettingsSnapshot) (cell.Color, bool) {
+				switch strings.ToLower(strings.TrimSpace(s.Mode)) {
+				case trectacore.ModeGlobal:
+					return cell.ColorHex("#00D2FF"), true
+				case trectacore.ModeDirect:
+					return cell.ColorHex("#FFB86C"), true
+				default:
+					return cell.ColorHex("#00FF88"), true
+				}
+			},
+			description: "Cycles global routing mode between RULE (follow rules), GLOBAL (all traffic to DefaultOutbound), and DIRECT (bypass proxies).",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.cycleRoutingMode()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.cycleRoutingMode()
 			},
 		},
 		{
@@ -728,6 +758,35 @@ func (s *settingsScreen) openEngineTuningModal() window.Modal {
 		next.RingBufferSize = ring
 		return s.applySnapshot(next)
 	})
+}
+
+func (s *settingsScreen) SetModeHandler(fn func(string) error) {
+	s.onSetMode = fn
+}
+
+func (s *settingsScreen) cycleRoutingMode() tea.Cmd {
+	if s.onSetMode == nil {
+		return nil
+	}
+	cur := strings.ToLower(strings.TrimSpace(s.snapshot.Mode))
+	next := trectacore.ModeGlobal
+	switch cur {
+	case "", trectacore.ModeRule:
+		next = trectacore.ModeGlobal
+	case trectacore.ModeGlobal:
+		next = trectacore.ModeDirect
+	case trectacore.ModeDirect:
+		next = trectacore.ModeRule
+	}
+	if err := s.onSetMode(next); err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+	} else {
+		s.errText = ""
+		s.snapshot.Mode = next
+		s.statusNote = "Routing Mode -> " + strings.ToUpper(next)
+	}
+	return nil
 }
 
 func (s *settingsScreen) openSSRFSettingsModal() window.Modal {

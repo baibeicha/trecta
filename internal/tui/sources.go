@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -15,11 +17,14 @@ import (
 	"github.com/baibeicha/flecta/events"
 	fgui "github.com/baibeicha/flecta/goatui"
 	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
 )
 
 // DataSource abstracts telemetry, routes, and reload operations for the TUI
@@ -41,6 +46,13 @@ type DataSource interface {
 	BenchmarkOutbounds(ctx context.Context) ([]trectacore.ProbeResult, error)
 	UpdateSubscriptions(ctx context.Context, name string) ([]sub.Status, error)
 	SetSubscriptions(ctx context.Context, subs []trectacore.SubscriptionConfig, updateNow bool) ([]sub.Status, error)
+	SetMode(ctx context.Context, mode string) error
+	ExplainRoute(ctx context.Context, in router.Input) (trectacore.RouteExplanation, error)
+	SelectGroupMember(ctx context.Context, group, member string) error
+	BenchmarkGroup(ctx context.Context, group string) (trectacore.GroupBenchmarkResult, error)
+	CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error)
+	ListProcesses(ctx context.Context) ([]process.Info, error)
+	SaveDiagram(ctx context.Context, layout map[string]config.DiagramNodePos) error
 }
 
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
@@ -115,7 +127,7 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 				snap := s.daemon.Snapshot()
 				ver := s.daemon.ConfigVersion()
 				pVer := s.daemon.ProbeVersion()
-				if !havePrev || snap != lastSnap {
+				if !havePrev || !statsSnapshotsEqual(snap, lastSnap) {
 					sender.Send(statusMsg{snap: snap})
 					lastSnap = snap
 				}
@@ -261,6 +273,52 @@ func (s *DirectSource) SetSubscriptions(ctx context.Context, subs []trectacore.S
 	return s.daemon.SetSubscriptions(ctx, subs, updateNow)
 }
 
+func (s *DirectSource) SetMode(_ context.Context, mode string) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SetMode(mode)
+}
+
+func (s *DirectSource) ExplainRoute(_ context.Context, in router.Input) (trectacore.RouteExplanation, error) {
+	if s.daemon == nil {
+		return trectacore.RouteExplanation{}, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ExplainRoute(in), nil
+}
+
+func (s *DirectSource) SelectGroupMember(_ context.Context, group, member string) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SetGroupSelected(group, member)
+}
+
+func (s *DirectSource) BenchmarkGroup(ctx context.Context, group string) (trectacore.GroupBenchmarkResult, error) {
+	if s.daemon == nil {
+		return trectacore.GroupBenchmarkResult{}, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.BenchmarkGroup(ctx, group)
+}
+
+func (s *DirectSource) CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error) {
+	if s.daemon == nil {
+		return trectacore.LeakCheckResult{}, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.CheckLeaks(ctx, "")
+}
+
+func (s *DirectSource) ListProcesses(_ context.Context) ([]process.Info, error) {
+	return process.ListRunning()
+}
+
+func (s *DirectSource) SaveDiagram(_ context.Context, layout map[string]config.DiagramNodePos) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SetDiagramLayout(layout)
+}
+
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
 type RemoteSource struct {
 	controlURL string
@@ -375,7 +433,7 @@ func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Send
 		return
 	}
 	s.mu.Lock()
-	statusChanged := !s.haveStatus || s.lastStatusErr != "" || snap != s.lastStatus
+	statusChanged := !s.haveStatus || s.lastStatusErr != "" || !statsSnapshotsEqual(snap, s.lastStatus)
 	s.lastStatus = snap
 	s.lastStatusErr = ""
 	s.haveStatus = true
@@ -545,7 +603,49 @@ func (s *RemoteSource) SetSubscriptions(ctx context.Context, subs []trectacore.S
 	return out, nil
 }
 
+func (s *RemoteSource) SetMode(ctx context.Context, mode string) error {
+	return s.doJSON(ctx, http.MethodPut, "/api/v1/mode", map[string]string{"mode": mode}, nil)
+}
+
+func (s *RemoteSource) ExplainRoute(ctx context.Context, in router.Input) (trectacore.RouteExplanation, error) {
+	var out trectacore.RouteExplanation
+	err := s.postJSON(ctx, "/api/v1/routes/explain", in, &out)
+	return out, err
+}
+
+func (s *RemoteSource) SelectGroupMember(ctx context.Context, group, member string) error {
+	path := "/api/v1/groups/" + url.PathEscape(group) + "/select"
+	return s.postJSON(ctx, path, map[string]string{"selected": member}, nil)
+}
+
+func (s *RemoteSource) BenchmarkGroup(ctx context.Context, group string) (trectacore.GroupBenchmarkResult, error) {
+	var out trectacore.GroupBenchmarkResult
+	path := "/api/v1/groups/" + url.PathEscape(group) + "/test"
+	err := s.postJSON(ctx, path, nil, &out)
+	return out, err
+}
+
+func (s *RemoteSource) CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error) {
+	var out trectacore.LeakCheckResult
+	err := s.postJSON(ctx, "/api/v1/probe/leak", map[string]string{}, &out)
+	return out, err
+}
+
+func (s *RemoteSource) ListProcesses(ctx context.Context) ([]process.Info, error) {
+	var out []process.Info
+	err := s.getJSON(ctx, "/api/v1/processes", &out)
+	return out, err
+}
+
+func (s *RemoteSource) SaveDiagram(ctx context.Context, layout map[string]config.DiagramNodePos) error {
+	return s.doJSON(ctx, http.MethodPut, "/api/v1/diagram", layout, nil)
+}
+
 func (s *RemoteSource) postJSON(ctx context.Context, path string, reqBody any, dst any) error {
+	return s.doJSON(ctx, http.MethodPost, path, reqBody, dst)
+}
+
+func (s *RemoteSource) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
 	var body io.Reader
 	if reqBody != nil {
 		data, err := json.Marshal(reqBody)
@@ -554,7 +654,7 @@ func (s *RemoteSource) postJSON(ctx context.Context, path string, reqBody any, d
 		}
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, s.controlURL+path, body)
 	if err != nil {
 		return err
 	}
@@ -653,4 +753,8 @@ func (s *RemoteSource) getJSON(ctx context.Context, path string, dst any) error 
 		return err
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+func statsSnapshotsEqual(a, b trectacore.StatsSnapshot) bool {
+	return reflect.DeepEqual(a, b)
 }

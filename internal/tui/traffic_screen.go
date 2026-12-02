@@ -28,9 +28,12 @@ const (
 type trafficScreen struct {
 	window.BaseScreen
 
-	label     string
-	onRefresh func()
-	onProbe   func()
+	label           string
+	onRefresh       func()
+	onProbe         func()
+	onSetMode       func(string) error
+	onQuickAddRoute func(trectacore.RouteConfig) error
+	onCheckLeaks    func()
 	table     *resizableTable
 	events    []pipeline.TrafficEvent
 	filtered  []pipeline.TrafficEvent
@@ -309,6 +312,22 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				if s.onProbe != nil {
 					s.onProbe()
 				}
+			case 'm', 'M':
+				s.cycleMode()
+			case 'L':
+				if s.onCheckLeaks != nil {
+					s.onCheckLeaks()
+				}
+			case 'R':
+				if ev, ok := s.selectedEvent(); ok && s.onQuickAddRoute != nil {
+					m := newQuickRuleFromEventModal(ev, collectOutboundChoices(s.modes), "", s.onQuickAddRoute)
+					return s, window.ShowModal(m)
+				}
+			case 'X':
+				if ev, ok := s.selectedEvent(); ok && s.onQuickAddRoute != nil {
+					m := newQuickRuleFromEventModal(ev, collectOutboundChoices(s.modes), "block", s.onQuickAddRoute)
+					return s, window.ShowModal(m)
+				}
 			case 'p':
 				s.focusedPanel = (s.focusedPanel + 1) % 3
 			case '[':
@@ -449,6 +468,52 @@ func (s *trafficScreen) clear() {
 	s.events = nil
 	s.filtered = nil
 	s.table.SetTotalRows(0)
+}
+
+func (s *trafficScreen) SetPhase3Handlers(onSetMode func(string) error, onQuickAddRoute func(trectacore.RouteConfig) error, onCheckLeaks func()) {
+	s.onSetMode = onSetMode
+	s.onQuickAddRoute = onQuickAddRoute
+	s.onCheckLeaks = onCheckLeaks
+}
+
+func (s *trafficScreen) cycleMode() {
+	if s.onSetMode == nil {
+		return
+	}
+	cur := strings.ToLower(strings.TrimSpace(s.modes.Mode))
+	next := trectacore.ModeGlobal
+	switch cur {
+	case "", trectacore.ModeRule:
+		next = trectacore.ModeGlobal
+	case trectacore.ModeGlobal:
+		next = trectacore.ModeDirect
+	case trectacore.ModeDirect:
+		next = trectacore.ModeRule
+	}
+	if err := s.onSetMode(next); err != nil {
+		s.connErr = err.Error()
+	} else {
+		s.connErr = ""
+		s.modes.Mode = next
+	}
+}
+
+func (s *trafficScreen) observedProcesses() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, ev := range s.events {
+		name := strings.TrimSpace(ev.Request.ProcessName)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, name)
+	}
+	return out
 }
 
 func frameArea(f *tea.Frame) buffer.Rect {
@@ -597,7 +662,16 @@ func (s *trafficScreen) View(f *tea.Frame) {
 			}
 		}
 
+		modeLabel := strings.ToUpper(emptyOrOff(s.modes.Mode))
+		if modeLabel == "OFF" {
+			modeLabel = "RULE"
+		}
 		lines = append(lines,
+			struct {
+				text  string
+				color cell.Color
+				mod   cell.Modifier
+			}{"Mode:         " + modeLabel, cell.ColorHex("#00FFAA"), cell.AttrBold},
 			struct {
 				text  string
 				color cell.Color
@@ -755,7 +829,7 @@ func (s *trafficScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, tbDiv)
 	}
 
-	footerText := " Enter:Details | T:Probe | F:Filter | Space:Pause | C:Clear | ,/.:Col | </>:ColW | P:Pane | 0:Reset | /:Omni"
+	footerText := " Enter:Details | R:Route | X:Block | M:Mode | L:LeakTest | T:Probe | F:Filter | Space:Pause | C:Clear | /:Omni"
 	drawFooterBar(f.Buffer, rows[1], footerText)
 }
 

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/baibeicha/goatui/pkg/core/buffer"
@@ -12,8 +13,12 @@ import (
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/goatui/pkg/widgets"
 	"github.com/baibeicha/goatui/pkg/window"
+	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
 )
 
 const (
@@ -24,16 +29,29 @@ const (
 type routesScreen struct {
 	window.BaseScreen
 
-	onRefresh    func()
-	onUpdate     func(daemon.RoutesSnapshot) error
-	onSave       func() (string, error)
-	onBenchmark  func()
+	onRefresh        func()
+	onUpdate         func(daemon.RoutesSnapshot) error
+	onSave           func() (string, error)
+	onBenchmark      func()
+	onSetMode        func(string) error
+	onExplainRoute   func(router.Input) (trectacore.RouteExplanation, error)
+	onSelectMember   func(group, member string) error
+	onBenchmarkGroup func(group string) (trectacore.GroupBenchmarkResult, error)
+	onSaveDiagram    func(map[string]config.DiagramNodePos) error
+	appPickerFn      func(selected []string, onPick func([]string)) window.Modal
+
 	snapshot     daemon.RoutesSnapshot
+	stats        trectacore.StatsSnapshot
 	latencies    map[string]trectacore.ProbeResult
 	loadErr      string
 	statusNote   string
 	outboundsTbl *resizableTable
 	routesTbl    *resizableTable
+
+	diagramMode     bool
+	diagram         *diagramView
+	lastDiagramArea buffer.Rect
+	pendingModal    window.Modal
 
 	focusedPanel int // 0: SSRF, 1: Outbounds, 2: Routes
 	ssrfHeight   int
@@ -62,7 +80,40 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		ssrfDblClick: newDoubleClickTracker(),
 		obDblClick:   newDoubleClickTracker(),
 		rtDblClick:   newDoubleClickTracker(),
+		diagram:      newDiagramView(),
 	}
+	s.diagram.SetCallbacks(
+		func(layout map[string]config.DiagramNodePos) {
+			s.snapshot.Diagram = layout
+			if s.onSaveDiagram != nil {
+				if err := s.onSaveDiagram(layout); err != nil {
+					s.loadErr = err.Error()
+				} else {
+					s.loadErr = ""
+					s.statusNote = "Saved diagram layout"
+				}
+			}
+		},
+		s.handleDiagramConnect,
+		func(groupName, memberName string) {
+			if s.onSelectMember == nil {
+				return
+			}
+			if err := s.onSelectMember(groupName, memberName); err != nil {
+				s.loadErr = err.Error()
+				s.statusNote = ""
+			} else {
+				s.loadErr = ""
+				s.statusNote = fmt.Sprintf("Selected %s -> %s", groupName, memberName)
+			}
+		},
+		func(nodeID string) {
+			s.pendingModal = s.modalForDiagramNode(nodeID)
+		},
+		func(groupName string) {
+			s.benchmarkGroup(groupName)
+		},
+	)
 
 	obCols := []widgets.TableColumn{
 		{Title: "Outbound", Width: 16, Align: widgets.AlignLeft},
@@ -256,6 +307,151 @@ func (s *routesScreen) SetBenchmarkHandler(fn func()) {
 	s.onBenchmark = fn
 }
 
+func (s *routesScreen) SetPhase3Handlers(
+	onSetMode func(string) error,
+	onExplainRoute func(router.Input) (trectacore.RouteExplanation, error),
+	onSelectMember func(group, member string) error,
+	onBenchmarkGroup func(group string) (trectacore.GroupBenchmarkResult, error),
+	onSaveDiagram func(map[string]config.DiagramNodePos) error,
+	appPickerFn func(selected []string, onPick func([]string)) window.Modal,
+) {
+	s.onSetMode = onSetMode
+	s.onExplainRoute = onExplainRoute
+	s.onSelectMember = onSelectMember
+	s.onBenchmarkGroup = onBenchmarkGroup
+	s.onSaveDiagram = onSaveDiagram
+	s.appPickerFn = appPickerFn
+}
+
+func (s *routesScreen) syncDiagram() {
+	if s.diagram != nil {
+		s.diagram.SetData(s.snapshot, s.stats, s.latencies, s.snapshot.Diagram)
+	}
+}
+
+func (s *routesScreen) subNames() []string {
+	seen := make(map[string]struct{})
+	var names []string
+	for _, ob := range s.snapshot.Outbounds {
+		if strings.HasPrefix(ob.Name, "sub:") {
+			rest := strings.TrimPrefix(ob.Name, "sub:")
+			if idx := strings.IndexByte(rest, ':'); idx > 0 {
+				subName := rest[:idx]
+				if _, ok := seen[subName]; !ok {
+					seen[subName] = struct{}{}
+					names = append(names, subName)
+				}
+			}
+		}
+	}
+	return names
+}
+
+func (s *routesScreen) cycleMode() {
+	if s.onSetMode == nil {
+		return
+	}
+	cur := strings.ToLower(strings.TrimSpace(s.snapshot.Mode))
+	nextMode := trectacore.ModeGlobal
+	switch cur {
+	case "", trectacore.ModeRule:
+		nextMode = trectacore.ModeGlobal
+	case trectacore.ModeGlobal:
+		nextMode = trectacore.ModeDirect
+	case trectacore.ModeDirect:
+		nextMode = trectacore.ModeRule
+	}
+	if err := s.onSetMode(nextMode); err != nil {
+		s.loadErr = err.Error()
+		s.statusNote = ""
+	} else {
+		s.loadErr = ""
+		s.snapshot.Mode = nextMode
+		s.statusNote = "Mode -> " + strings.ToUpper(nextMode)
+		s.syncDiagram()
+	}
+}
+
+func (s *routesScreen) benchmarkGroup(groupName string) {
+	if s.onBenchmarkGroup == nil || groupName == "" {
+		return
+	}
+	res, err := s.onBenchmarkGroup(groupName)
+	if err != nil {
+		s.loadErr = err.Error()
+		s.statusNote = ""
+		return
+	}
+	s.loadErr = ""
+	if res.Leader != "" {
+		s.statusNote = fmt.Sprintf("Group %s leader: %s (%d tested)", groupName, res.Leader, len(res.Results))
+	} else {
+		s.statusNote = fmt.Sprintf("Group %s benchmarked (%d tested)", groupName, len(res.Results))
+	}
+}
+
+func (s *routesScreen) handleDiagramConnect(srcID, dstID string) {
+	switch {
+	case strings.HasPrefix(srcID, "rule:") && (strings.HasPrefix(dstID, "group:") || strings.HasPrefix(dstID, "outbound:")):
+		idx, err := strconv.Atoi(strings.TrimPrefix(srcID, "rule:"))
+		if err != nil || idx < 0 || idx >= len(s.snapshot.Routes) {
+			return
+		}
+		target := strings.TrimPrefix(strings.TrimPrefix(dstID, "group:"), "outbound:")
+		next := cloneSnapshot(s.snapshot)
+		next.Routes[idx].Outbound = target
+		_ = s.applyPatch(next)
+	case strings.HasPrefix(srcID, "group:") && strings.HasPrefix(dstID, "outbound:"):
+		groupName := strings.TrimPrefix(srcID, "group:")
+		obName := strings.TrimPrefix(dstID, "outbound:")
+		next := cloneSnapshot(s.snapshot)
+		for i := range next.Outbounds {
+			if next.Outbounds[i].Name != groupName || next.Outbounds[i].Pool == nil {
+				continue
+			}
+			mems := append([]string(nil), next.Outbounds[i].Pool.Members...)
+			found := false
+			for j, m := range mems {
+				if m == obName {
+					mems = append(mems[:j], mems[j+1:]...)
+					found = true
+					break
+				}
+			}
+			if !found {
+				mems = append(mems, obName)
+			}
+			next.Outbounds[i].Pool.Members = mems
+			_ = s.applyPatch(next)
+			return
+		}
+	}
+}
+
+func (s *routesScreen) modalForDiagramNode(nodeID string) window.Modal {
+	switch {
+	case strings.HasPrefix(nodeID, "rule:"):
+		idx, err := strconv.Atoi(strings.TrimPrefix(nodeID, "rule:"))
+		if err != nil || idx < 0 || idx >= len(s.snapshot.Routes) {
+			return nil
+		}
+		r := s.snapshot.Routes[idx]
+		return newRouteEditModalWithApps(false, r, collectOutboundChoices(s.snapshot), s.appPickerFn, func(updated trectacore.RouteConfig) error {
+			next := cloneSnapshot(s.snapshot)
+			next.Routes[idx] = updated
+			return s.applyPatch(next)
+		})
+	case strings.HasPrefix(nodeID, "group:"), strings.HasPrefix(nodeID, "outbound:"):
+		name := strings.TrimPrefix(strings.TrimPrefix(nodeID, "group:"), "outbound:")
+		for idx, ob := range s.snapshot.Outbounds {
+			if ob.Name == name {
+				return s.openOutboundOrGroupEditModal(idx)
+			}
+		}
+	}
+	return nil
+}
+
 func (s *routesScreen) formatPing(name string) string {
 	txt, _ := s.pingBadge(name)
 	return txt
@@ -295,11 +491,85 @@ func (s *routesScreen) resetLayout() {
 }
 
 func (s *routesScreen) openAddRuleModal() window.Modal {
-	return newRouteEditModal(true, trectacore.RouteConfig{}, collectOutboundChoices(s.snapshot), func(created trectacore.RouteConfig) error {
+	return newRouteEditModalWithApps(true, trectacore.RouteConfig{}, collectOutboundChoices(s.snapshot), s.appPickerFn, func(created trectacore.RouteConfig) error {
 		next := cloneSnapshot(s.snapshot)
 		next.Routes = append(next.Routes, created)
 		return s.applyPatch(next)
 	})
+}
+
+func (s *routesScreen) openAddGroupModal() window.Modal {
+	def := trectacore.OutboundConfig{
+		Type: "pool",
+		Pool: &trectacore.PoolConfig{Strategy: "url-test"},
+	}
+	return newGroupEditModal(true, def, s.snapshot.Outbounds, s.subNames(), func(created trectacore.OutboundConfig) error {
+		next := cloneSnapshot(s.snapshot)
+		next.Outbounds = append(next.Outbounds, created)
+		return s.applyPatch(next)
+	})
+}
+
+func (s *routesScreen) openExplainRouteModal() window.Modal {
+	fields := []formField{
+		{key: "host", label: "Host / Domain", value: "api.openai.com", kind: fieldText},
+		{key: "port", label: "Port", value: "443", kind: fieldText},
+		{key: "process", label: "Process Name", value: "", kind: fieldText},
+		{key: "subject", label: "Subject", value: "", kind: fieldText},
+		{key: "method", label: "Method", value: "CONNECT", kind: fieldText},
+	}
+	return newFormModal(" Explain Route (What-If) ", fields, func(m map[string]formField) error {
+		if s.onExplainRoute == nil {
+			return fmt.Errorf("route explainer unavailable")
+		}
+		port := uint16(443)
+		if p, err := strconv.Atoi(strings.TrimSpace(m["port"].value)); err == nil && p > 0 && p <= 65535 {
+			port = uint16(p)
+		}
+		in := router.Input{
+			Host:    strings.TrimSpace(m["host"].value),
+			Port:    port,
+			Process: process.Info{Name: strings.TrimSpace(m["process"].value)},
+			Subject: pipeline.Subject{ID: strings.TrimSpace(m["subject"].value)},
+			Method:  strings.TrimSpace(m["method"].value),
+		}
+		exp, err := s.onExplainRoute(in)
+		if err != nil {
+			return err
+		}
+		if s.diagram != nil {
+			s.diagram.SetHighlight(&exp)
+		}
+		s.loadErr = ""
+		s.statusNote = fmt.Sprintf("What-If %s -> %s (mode=%s, rule=%d, leader=%s)",
+			in.Host, exp.TargetOutbound, exp.Mode, exp.MatchedRuleIndex, emptyDash(exp.ResolvedLeader))
+		return nil
+	})
+}
+
+func (s *routesScreen) openOutboundOrGroupEditModal(idx int) window.Modal {
+	if idx < 0 || idx >= len(s.snapshot.Outbounds) {
+		return nil
+	}
+	ob := s.snapshot.Outbounds[idx]
+	oldName := ob.Name
+	saveFn := func(updated trectacore.OutboundConfig) error {
+		next := cloneSnapshot(s.snapshot)
+		next.Outbounds[idx] = updated
+		if next.DefaultOutbound == oldName {
+			next.DefaultOutbound = updated.Name
+		}
+		for i := range next.Routes {
+			if next.Routes[i].Outbound == oldName {
+				next.Routes[i].Outbound = updated.Name
+			}
+		}
+		return s.applyPatch(next)
+	}
+	if strings.EqualFold(ob.Type, "pool") || ob.Pool != nil {
+		return newGroupEditModal(false, ob, s.snapshot.Outbounds, s.subNames(), saveFn)
+	}
+	return newOutboundEditModal(false, ob, saveFn)
 }
 
 func (s *routesScreen) openAddOutboundModal() window.Modal {
@@ -338,6 +608,7 @@ func (s *routesScreen) applyPatch(next daemon.RoutesSnapshot) error {
 	s.snapshot = next
 	s.outboundsTbl.SetTotalRows(len(next.Outbounds))
 	s.routesTbl.SetTotalRows(len(next.Routes))
+	s.syncDiagram()
 	return nil
 }
 
@@ -356,32 +627,14 @@ func (s *routesScreen) openEditorForFocused() window.Modal {
 	case 0:
 		return newSSRFEditModal(cloneSnapshot(s.snapshot), s.applyPatch)
 	case 1:
-		idx := s.outboundsTbl.Selected()
-		if idx < 0 || idx >= len(s.snapshot.Outbounds) {
-			return nil
-		}
-		ob := s.snapshot.Outbounds[idx]
-		oldName := ob.Name
-		return newOutboundEditModal(false, ob, func(updated trectacore.OutboundConfig) error {
-			next := cloneSnapshot(s.snapshot)
-			next.Outbounds[idx] = updated
-			if next.DefaultOutbound == oldName {
-				next.DefaultOutbound = updated.Name
-			}
-			for i := range next.Routes {
-				if next.Routes[i].Outbound == oldName {
-					next.Routes[i].Outbound = updated.Name
-				}
-			}
-			return s.applyPatch(next)
-		})
+		return s.openOutboundOrGroupEditModal(s.outboundsTbl.Selected())
 	default:
 		idx := s.routesTbl.Selected()
 		if idx < 0 || idx >= len(s.snapshot.Routes) {
 			return nil
 		}
 		r := s.snapshot.Routes[idx]
-		return newRouteEditModal(false, r, collectOutboundChoices(s.snapshot), func(updated trectacore.RouteConfig) error {
+		return newRouteEditModalWithApps(false, r, collectOutboundChoices(s.snapshot), s.appPickerFn, func(updated trectacore.RouteConfig) error {
 			next := cloneSnapshot(s.snapshot)
 			next.Routes[idx] = updated
 			return s.applyPatch(next)
@@ -397,11 +650,7 @@ func (s *routesScreen) openAddModal() window.Modal {
 			return s.applyPatch(next)
 		})
 	}
-	return newRouteEditModal(true, trectacore.RouteConfig{}, collectOutboundChoices(s.snapshot), func(created trectacore.RouteConfig) error {
-		next := cloneSnapshot(s.snapshot)
-		next.Routes = append(next.Routes, created)
-		return s.applyPatch(next)
-	})
+	return s.openAddRuleModal()
 }
 
 func (s *routesScreen) deleteFocused() {
@@ -468,21 +717,8 @@ func (s *routesScreen) openSelectedDetail() tea.Cmd {
 		idx := s.outboundsTbl.Selected()
 		if idx >= 0 && idx < len(s.snapshot.Outbounds) {
 			ob := s.snapshot.Outbounds[idx]
-			oldName := ob.Name
 			return window.ShowModal(newOutboundDetailModal(ob, ob.Name == s.snapshot.DefaultOutbound, func() window.Modal {
-				return newOutboundEditModal(false, ob, func(updated trectacore.OutboundConfig) error {
-					next := cloneSnapshot(s.snapshot)
-					next.Outbounds[idx] = updated
-					if next.DefaultOutbound == oldName {
-						next.DefaultOutbound = updated.Name
-					}
-					for i := range next.Routes {
-						if next.Routes[i].Outbound == oldName {
-							next.Routes[i].Outbound = updated.Name
-						}
-					}
-					return s.applyPatch(next)
-				})
+				return s.openOutboundOrGroupEditModal(idx)
 			}))
 		}
 		return nil
@@ -491,7 +727,7 @@ func (s *routesScreen) openSelectedDetail() tea.Cmd {
 	if idx >= 0 && idx < len(s.snapshot.Routes) {
 		r := s.snapshot.Routes[idx]
 		return window.ShowModal(newRouteDetailModal(idx, r, func() window.Modal {
-			return newRouteEditModal(false, r, collectOutboundChoices(s.snapshot), func(updated trectacore.RouteConfig) error {
+			return newRouteEditModalWithApps(false, r, collectOutboundChoices(s.snapshot), s.appPickerFn, func(updated trectacore.RouteConfig) error {
 				next := cloneSnapshot(s.snapshot)
 				next.Routes[idx] = updated
 				return s.applyPatch(next)
@@ -504,6 +740,81 @@ func (s *routesScreen) openSelectedDetail() tea.Cmd {
 func (s *routesScreen) Init() tea.Cmd { return nil }
 
 func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
+	switch msg := msg.(type) {
+	case statusMsg:
+		if msg.err == "" {
+			s.stats = msg.snap
+			s.syncDiagram()
+		}
+		return s, nil
+
+	case routesMsg:
+		if msg.err != "" {
+			s.loadErr = msg.err
+		} else {
+			s.loadErr = ""
+			s.snapshot = msg.routes
+			if len(msg.routes.Latencies) > 0 {
+				s.latencies = msg.routes.Latencies
+			}
+			s.outboundsTbl.SetTotalRows(len(s.snapshot.Outbounds))
+			s.routesTbl.SetTotalRows(len(s.snapshot.Routes))
+			s.syncDiagram()
+		}
+		return s, nil
+
+	case probeMsg:
+		if msg.err == "" && len(msg.probe.Outbounds) > 0 {
+			s.latencies = msg.probe.Outbounds
+			s.syncDiagram()
+		}
+		return s, nil
+	}
+
+	if s.diagramMode && s.diagram != nil {
+		if k, ok := msg.(tea.KeyMsg); ok && !k.Key.IsRelease() && k.Key.Type == input.KeyRune {
+			switch k.Key.Rune {
+			case 'v', 'V':
+				s.diagramMode = false
+				return s, nil
+			case 'm', 'M':
+				s.cycleMode()
+				return s, nil
+			case 'g', 'G':
+				if m := s.openAddGroupModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
+			case 'E':
+				if m := s.openExplainRouteModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
+			case 'w':
+				if s.onSave != nil {
+					path, err := s.onSave()
+					if err != nil {
+						s.loadErr = err.Error()
+						s.statusNote = ""
+					} else {
+						s.loadErr = ""
+						if path != "" {
+							s.statusNote = "Saved: " + path
+						} else {
+							s.statusNote = "Saved routes override"
+						}
+					}
+					return s, nil
+				}
+			}
+		}
+		s.diagram.Update(msg, s.lastDiagramArea)
+		if s.pendingModal != nil {
+			m := s.pendingModal
+			s.pendingModal = nil
+			return s, window.ShowModal(m)
+		}
+		return s, nil
+	}
+
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
 		if msg.Key.IsRelease() {
@@ -541,6 +852,19 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			tbl.ScrollDown(10)
 		case input.KeyRune:
 			switch msg.Key.Rune {
+			case 'v', 'V':
+				s.diagramMode = !s.diagramMode
+				s.syncDiagram()
+			case 'm', 'M':
+				s.cycleMode()
+			case 'g', 'G':
+				if m := s.openAddGroupModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
+			case 'E':
+				if m := s.openExplainRouteModal(); m != nil {
+					return s, window.ShowModal(m)
+				}
 			case 'k':
 				tbl.ScrollUp(1)
 			case 'j':
@@ -567,7 +891,16 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 				} else if s.onBenchmark != nil {
 					s.onBenchmark()
 				}
-			case 'T', 'b', 'B':
+	case 'T', 'b', 'B':
+				if s.focusedPanel == 1 {
+					idx := s.outboundsTbl.Selected()
+					if idx >= 0 && idx < len(s.snapshot.Outbounds) &&
+						(strings.EqualFold(s.snapshot.Outbounds[idx].Type, "pool") || s.snapshot.Outbounds[idx].Pool != nil) &&
+						s.onBenchmarkGroup != nil {
+						s.benchmarkGroup(s.snapshot.Outbounds[idx].Name)
+						break
+					}
+				}
 				if s.onBenchmark != nil {
 					s.onBenchmark()
 				}
@@ -684,31 +1017,39 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 			}
 			return s, nil
 		}
-
-	case routesMsg:
-		if msg.err != "" {
-			s.loadErr = msg.err
-		} else {
-			s.loadErr = ""
-			s.snapshot = msg.routes
-			if len(msg.routes.Latencies) > 0 {
-				s.latencies = msg.routes.Latencies
-			}
-			s.outboundsTbl.SetTotalRows(len(s.snapshot.Outbounds))
-			s.routesTbl.SetTotalRows(len(s.snapshot.Routes))
-		}
-
-	case probeMsg:
-		if msg.err == "" && len(msg.probe.Outbounds) > 0 {
-			s.latencies = msg.probe.Outbounds
-		}
 	}
+
 	return s, nil
 }
 
 func (s *routesScreen) View(f *tea.Frame) {
 	area := frameArea(f)
 	if area.IsEmpty() {
+		return
+	}
+
+	if s.diagramMode && s.diagram != nil {
+		rows := layout.SplitVertical(area,
+			layout.Fixed(2),
+			layout.Flex(1),
+			layout.Fixed(1),
+		)
+		modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
+		if modeStr == "-" {
+			modeStr = "RULE"
+		}
+		hdr := fmt.Sprintf(" Topology Diagram | Mode: %s | Default: %s", modeStr, emptyDash(s.snapshot.DefaultOutbound))
+		if s.loadErr != "" {
+			hdr += " | Err: " + s.loadErr
+		} else if s.statusNote != "" {
+			hdr += " | " + s.statusNote
+		}
+		drawClippedLine(f.Buffer, rows[0].X+1, rows[0].Y, max(1, rows[0].Width-2), hdr, cell.ColorHex("#00D2FF"), cell.DefaultColor(), cell.AttrBold)
+		s.lastDiagramArea = rows[1]
+		if !s.lastDiagramArea.IsEmpty() {
+			s.diagram.View(f.Buffer, s.lastDiagramArea)
+		}
+		drawFooterBar(f.Buffer, rows[2], " V:Table | Drag:Move/Wire | Click:Select | Enter/DblClick:Edit | C:Wire | A:Auto | D:HideDead | T:Bench | M:Mode | G:Group | E:Explain")
 		return
 	}
 
@@ -755,7 +1096,11 @@ func (s *routesScreen) View(f *tea.Frame) {
 			denyPriv = "enabled"
 			denyColor = cell.ColorHex("#00FF88")
 		}
-		line1 := fmt.Sprintf("DenyPrivateNetworks: %s  |  DefaultOutbound: %s", denyPriv, emptyDash(s.snapshot.DefaultOutbound))
+		modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
+		if modeStr == "-" {
+			modeStr = "RULE"
+		}
+		line1 := fmt.Sprintf("Mode: %s  |  DenyPrivateNetworks: %s  |  Default: %s", modeStr, denyPriv, emptyDash(s.snapshot.DefaultOutbound))
 		drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y, maxSSRFW, line1, denyColor, cell.DefaultColor(), 0)
 		if ssrfInner.Height > 1 {
 			line2 := fmt.Sprintf("AllowCIDRs: [%s]  |  DenyCIDRs: [%s]",
@@ -803,7 +1148,7 @@ func (s *routesScreen) View(f *tea.Frame) {
 		drawDividerHighlight(f.Buffer, div2)
 	}
 
-	footerText := " Enter:Info | Space:Def | B/T:PingAll | E:Edit | A:Add | X:Del | W:Save | P:Pane | </>:Col | /:Omni"
+	footerText := " V:Diagram | M:Mode | G:Group | E:Explain | B/T:Ping | Enter:Info | e:Edit | a:Add | x:Del | w:Save | /:Omni"
 	drawFooterBar(f.Buffer, rows[3], footerText)
 }
 

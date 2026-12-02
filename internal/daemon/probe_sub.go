@@ -291,6 +291,7 @@ func (d *Daemon) backgroundLoop(ctx context.Context) {
 
 	lastProbeAt := time.Time{}
 	lastSubCheck := make(map[string]time.Time)
+	lastGroupBench := make(map[string]time.Time)
 
 	runOnce := func() {
 		cfg := d.Config()
@@ -324,6 +325,28 @@ func (d *Daemon) backgroundLoop(ctx context.Context) {
 			_ = d.ProbeNow(pCtx, "")
 			cancel()
 			lastProbeAt = time.Now()
+		}
+
+		// 3. Periodic BenchmarkGroup for url-test and fallback pool groups with Interval > 0.
+		for _, ob := range cfg.Outbounds {
+			if ob.Type != "pool" || ob.Pool == nil || ob.Pool.Interval <= 0 {
+				continue
+			}
+			strategy := strings.ToLower(strings.TrimSpace(ob.Pool.Strategy))
+			if strategy != "url-test" && strategy != "fallback" {
+				continue
+			}
+			prevAt := lastGroupBench[ob.Name]
+			if prevAt.IsZero() || now.Sub(prevAt) >= ob.Pool.Interval {
+				timeout := 8 * time.Second
+				if ob.Pool.Timeout > timeout {
+					timeout = ob.Pool.Timeout + 2*time.Second
+				}
+				gCtx, cancel := context.WithTimeout(ctx, timeout)
+				_, _ = d.BenchmarkGroup(gCtx, ob.Name)
+				cancel()
+				lastGroupBench[ob.Name] = time.Now()
+			}
 		}
 	}
 

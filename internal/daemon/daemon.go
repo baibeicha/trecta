@@ -32,6 +32,9 @@ import (
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
+	"github.com/baibeicha/trectacore/pool"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
 	"github.com/baibeicha/trectacore/tun"
 	corevcr "github.com/baibeicha/trectacore/vcr"
 	"github.com/baibeicha/trectacore/xtransports"
@@ -58,6 +61,7 @@ type SettingsSnapshot struct {
 	ConfigPath      string                      `json:"config_path,omitempty"`
 	OverridePath    string                      `json:"override_path,omitempty"`
 	EnvPath         string                      `json:"env_path,omitempty"`
+	Mode            string                      `json:"mode"`
 	Listeners       []trectacore.ListenerConfig `json:"listeners"`
 	DefaultOutbound string                      `json:"default_outbound"`
 	SSRF            trectacore.SSRFConfig       `json:"ssrf"`
@@ -82,13 +86,16 @@ type SettingsSnapshot struct {
 // RoutesSnapshot describes active routing, SSRF, outbound configuration,
 // and runtime mode indicators exposed via GET /api/v1/routes and consumed by the TUI.
 type RoutesSnapshot struct {
-	DefaultOutbound string                      `json:"default_outbound"`
-	SSRF            trectacore.SSRFConfig       `json:"ssrf"`
-	Routes          []trectacore.RouteConfig    `json:"routes"`
-	Outbounds       []trectacore.OutboundConfig `json:"outbounds"`
-	Subjects        []trectacore.SubjectConfig  `json:"subjects,omitempty"`
-	SysProxy        bool                        `json:"sysproxy"`
-	TUN             bool                        `json:"tun"`
+	Mode            string                            `json:"mode"`
+	DefaultOutbound string                            `json:"default_outbound"`
+	SSRF            trectacore.SSRFConfig             `json:"ssrf"`
+	Routes          []trectacore.RouteConfig          `json:"routes"`
+	Outbounds       []trectacore.OutboundConfig       `json:"outbounds"`
+	GroupStatuses   map[string]pool.PoolStatus        `json:"group_statuses,omitempty"`
+	Subjects        []trectacore.SubjectConfig        `json:"subjects,omitempty"`
+	Diagram         map[string]config.DiagramNodePos  `json:"diagram,omitempty"`
+	SysProxy        bool                              `json:"sysproxy"`
+	TUN             bool                              `json:"tun"`
 	MITM            bool                              `json:"mitm"`
 	VCRMode         string                            `json:"vcr_mode,omitempty"`
 	Listeners       []string                          `json:"listeners,omitempty"`
@@ -114,6 +121,7 @@ type Daemon struct {
 
 	mu            sync.Mutex
 	cfg           *trectacore.Config
+	diagram       map[string]config.DiagramNodePos
 	configVer     atomic.Uint64
 	probeVer      atomic.Uint64
 	listeners     []net.Listener
@@ -222,6 +230,7 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		vcrStore:    vcrStore,
 		sysMgr:      sysproxy.NewManager(""),
 		cfg:         cfg,
+		diagram:     config.LoadDiagramLayout(opts.ConfigPath),
 		latencies:   make(map[string]trectacore.ProbeResult),
 		subStatuses: syncSubStatuses(nil, cfg.Subscriptions),
 		subWakeCh:   make(chan struct{}, 1),
@@ -245,10 +254,22 @@ func (d *Daemon) Config() *trectacore.Config {
 // active config, routes, settings, listeners, SysProxy, or TUN state changes.
 func (d *Daemon) ConfigVersion() uint64 { return d.configVer.Load() }
 
+func cloneDiagram(src map[string]config.DiagramNodePos) map[string]config.DiagramNodePos {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]config.DiagramNodePos, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 // RoutesInfo returns a snapshot of active routes, SSRF policy, and outbounds.
 func (d *Daemon) RoutesInfo() RoutesSnapshot {
 	d.mu.Lock()
 	cfg := d.cfg
+	diagram := cloneDiagram(d.diagram)
 	tunActive := d.tunRunner != nil
 	sysOwned := d.sysProxyOwned
 	d.mu.Unlock()
@@ -298,11 +319,14 @@ func (d *Daemon) RoutesInfo() RoutesSnapshot {
 	d.probeMu.RUnlock()
 
 	return RoutesSnapshot{
+		Mode:            d.engine.Mode(),
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF:            cfg.SSRF,
 		Routes:          append([]trectacore.RouteConfig(nil), cfg.Routes...),
 		Outbounds:       obs,
+		GroupStatuses:   d.engine.GroupStatuses(),
 		Subjects:        append([]trectacore.SubjectConfig(nil), cfg.Subjects...),
+		Diagram:         diagram,
 		SysProxy:        sysActive,
 		TUN:             tunActive || cfg.TUN.Enabled,
 		MITM:            cfg.MITM.Enabled,
@@ -352,6 +376,7 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 	d.mu.Lock()
 	cfg := d.cfg
 	cfgPath := d.configPath
+	diagramCopy := cloneDiagram(d.diagram)
 	d.mu.Unlock()
 	if cfg == nil {
 		return "", errors.New("daemon: nil config")
@@ -400,6 +425,7 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 	ringSize := cfg.RingBufferSize
 
 	ov := config.RoutesOverride{
+		Mode:            d.engine.Mode(),
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF:            &ssrfCopy,
 		Routes:          append([]trectacore.RouteConfig(nil), cfg.Routes...),
@@ -411,6 +437,7 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 		SysProxy:        &sysCopy,
 		LatencyTest:     &latencyCopy,
 		Subscriptions:   subsCopy,
+		Diagram:         diagramCopy,
 		ChaosDisabled:   &chaosDisabled,
 		DialTimeout:     &dialTimeout,
 		IdleTimeout:     &idleTimeout,
@@ -465,6 +492,7 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 		ConfigPath:      cfgPath,
 		OverridePath:    config.OverridePath(cfgPath),
 		EnvPath:         envPath,
+		Mode:            d.engine.Mode(),
 		Listeners:       append([]trectacore.ListenerConfig(nil), cfg.Listeners...),
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF: trectacore.SSRFConfig{
@@ -515,6 +543,117 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 		TUNActive:       tunActive,
 		SysProxyActive:  sysActive,
 	}
+}
+
+// SetMode normalizes and switches the active routing mode, persists overrides,
+// and bumps ConfigVersion.
+func (d *Daemon) SetMode(mode string) error {
+	norm, err := trectacore.NormalizeMode(mode)
+	if err != nil {
+		return err
+	}
+	if err := d.engine.SetMode(norm); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.cfg != nil {
+		copied := *d.cfg
+		copied.Mode = norm
+		d.cfg = &copied
+	}
+	hasConfigPath := d.configPath != ""
+	d.mu.Unlock()
+	if hasConfigPath {
+		if _, err := d.SaveRoutesOverride(); err != nil {
+			return err
+		}
+	}
+	d.configVer.Add(1)
+	return nil
+}
+
+// SetGroupSelected switches the selected member of a proxy group/pool, persists
+// overrides, and bumps ConfigVersion.
+func (d *Daemon) SetGroupSelected(group, member string) error {
+	if err := d.engine.SetGroupSelected(group, member); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.cfg != nil {
+		copied := *d.cfg
+		obs := append([]trectacore.OutboundConfig(nil), d.cfg.Outbounds...)
+		for i := range obs {
+			if obs[i].Name == group && obs[i].Pool != nil {
+				poolCopy := *obs[i].Pool
+				poolCopy.Selected = member
+				obs[i].Pool = &poolCopy
+				break
+			}
+		}
+		copied.Outbounds = obs
+		d.cfg = &copied
+	}
+	hasConfigPath := d.configPath != ""
+	d.mu.Unlock()
+	if hasConfigPath {
+		if _, err := d.SaveRoutesOverride(); err != nil {
+			return err
+		}
+	}
+	d.configVer.Add(1)
+	return nil
+}
+
+// BenchmarkGroup probes all members of groupName using configured probe URLs
+// and bumps ProbeVersion so subscribers refresh.
+func (d *Daemon) BenchmarkGroup(ctx context.Context, groupName string) (trectacore.GroupBenchmarkResult, error) {
+	cfg := d.Config()
+	if cfg == nil {
+		cfg = trectacore.DefaultConfig()
+	}
+	res, err := d.engine.BenchmarkGroup(ctx, groupName, cfg.LatencyTest.URL, cfg.LatencyTest.GeoURL)
+	if err != nil {
+		return res, err
+	}
+	d.probeMu.Lock()
+	if d.latencies == nil {
+		d.latencies = make(map[string]trectacore.ProbeResult)
+	}
+	for _, r := range res.Results {
+		if r.Outbound != "" {
+			d.latencies[r.Outbound] = r
+		}
+	}
+	d.probeMu.Unlock()
+	d.probeVer.Add(1)
+	return res, nil
+}
+
+// ExplainRoute evaluates authorization and routing for in without dialing.
+func (d *Daemon) ExplainRoute(in router.Input) trectacore.RouteExplanation {
+	return d.engine.ExplainRoute(in)
+}
+
+// CheckLeaks probes direct vs active proxy exit IPs to detect potential leaks.
+func (d *Daemon) CheckLeaks(ctx context.Context, _ string) (trectacore.LeakCheckResult, error) {
+	return d.engine.CheckLeaks(ctx), nil
+}
+
+// SetDiagramLayout stores the visual routing diagram node positions, persists
+// overrides, and bumps ConfigVersion.
+func (d *Daemon) SetDiagramLayout(layout map[string]config.DiagramNodePos) error {
+	cloned := cloneDiagram(layout)
+	d.mu.Lock()
+	d.diagram = cloned
+	hasConfigPath := d.configPath != ""
+	d.mu.Unlock()
+	if hasConfigPath {
+		if _, err := d.SaveRoutesOverride(); err != nil {
+			return err
+		}
+	}
+	d.configVer.Add(1)
+	return nil
 }
 
 // InstallUserCA initializes trecta's local MITM Root CA (if absent) and installs
@@ -1395,12 +1534,125 @@ func (d *Daemon) Routes(r *web.Router) {
 		return statuses, nil
 	})
 
+	r.GET("/api/v1/mode", func(context.Context) (map[string]string, error) {
+		return map[string]string{"mode": d.engine.Mode()}, nil
+	})
+
+	r.PUT("/api/v1/mode", func(ctx context.Context) (map[string]string, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return nil, web.BadRequest("empty body")
+		}
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+			return nil, web.BadRequest("invalid mode json: " + err.Error())
+		}
+		if err := d.SetMode(body.Mode); err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return map[string]string{"mode": d.engine.Mode()}, nil
+	})
+
+	r.POST("/api/v1/routes/explain", func(ctx context.Context) (trectacore.RouteExplanation, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return trectacore.RouteExplanation{}, web.BadRequest("empty body")
+		}
+		var in router.Input
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&in); err != nil {
+			return trectacore.RouteExplanation{}, web.BadRequest("invalid explain input json: " + err.Error())
+		}
+		return d.ExplainRoute(in), nil
+	})
+
+	r.POST("/api/v1/groups/{name}/select", func(ctx context.Context) (map[string]any, error) {
+		name := pathParam(ctx, "name")
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return nil, web.BadRequest("empty body")
+		}
+		var body struct {
+			Selected string `json:"selected"`
+		}
+		if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+			return nil, web.BadRequest("invalid select json: " + err.Error())
+		}
+		if err := d.SetGroupSelected(name, body.Selected); err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return map[string]any{
+			"group":          name,
+			"selected":       body.Selected,
+			"group_statuses": d.engine.GroupStatuses(),
+		}, nil
+	})
+
+	r.POST("/api/v1/groups/{name}/test", func(ctx context.Context) (trectacore.GroupBenchmarkResult, error) {
+		name := pathParam(ctx, "name")
+		res, err := d.BenchmarkGroup(ctx, name)
+		if err != nil {
+			return res, web.BadRequest(err.Error())
+		}
+		return res, nil
+	})
+
+	r.POST("/api/v1/probe/leak", func(ctx context.Context) (trectacore.LeakCheckResult, error) {
+		req := web.Request(ctx)
+		var body struct {
+			Outbound string `json:"outbound"`
+		}
+		if req != nil && req.Body != nil && req.ContentLength != 0 {
+			if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				return trectacore.LeakCheckResult{}, web.BadRequest("invalid leak check json: " + err.Error())
+			}
+		}
+		return d.CheckLeaks(ctx, body.Outbound)
+	})
+
+	r.GET("/api/v1/processes", func(context.Context) ([]process.Info, error) {
+		list, err := process.ListRunning()
+		if err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return list, nil
+	})
+
+	r.PUT("/api/v1/diagram", func(ctx context.Context) (map[string]any, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return nil, web.BadRequest("empty body")
+		}
+		var layout map[string]config.DiagramNodePos
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&layout); err != nil {
+			return nil, web.BadRequest("invalid diagram json: " + err.Error())
+		}
+		if err := d.SetDiagramLayout(layout); err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+		return map[string]any{
+			"saved":   true,
+			"diagram": d.RoutesInfo().Diagram,
+		}, nil
+	})
+
 	info := openapi.Info{
 		Title:       "trecta Control API",
 		Version:     "0.1.0",
 		Description: "Local and Egress Gateway control, telemetry, and live traffic streaming API.",
 	}
 	r.GET("/openapi.json", openapi.Handler(r.Routes(), info))
+}
+
+func pathParam(ctx context.Context, key string) string {
+	val := web.ParamsFrom(ctx).Get(key)
+	if val == "" {
+		if req := web.Request(ctx); req != nil {
+			val = req.PathValue(key)
+		}
+	}
+	return val
 }
 
 func (d *Daemon) bridgeEvents(ctx context.Context) {

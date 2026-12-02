@@ -13,9 +13,12 @@ import (
 	"github.com/baibeicha/goatui/pkg/driver/input"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/goatui/pkg/window"
+	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/process"
+	"github.com/baibeicha/trectacore/router"
 )
 
 const (
@@ -144,8 +147,11 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 		},
 	)
 	d.traffic.SetProbeHandler(d.triggerProbeAsync)
+	d.traffic.SetPhase3Handlers(d.setModeSync, d.quickAddRouteSync, d.triggerLeakCheckAsync)
 	d.routes.SetBenchmarkHandler(d.triggerBenchmarkAsync)
+	d.routes.SetPhase3Handlers(d.setModeSync, d.explainRouteSync, d.selectGroupMemberSync, d.benchmarkGroupSync, d.saveDiagramSync, d.openAppPickerModal)
 	d.settings.SetProbeSubHandlers(d.triggerProbeAsync, d.updateSubscriptionsSync, d.saveSubscriptionsSync)
+	d.settings.SetModeHandler(d.setModeSync)
 	d.share = newShareScreen(func(host string) (share.Bundle, error) {
 		if d.source == nil {
 			return share.Bundle{}, nil
@@ -155,6 +161,118 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 		return d.source.Share(ctx, host)
 	})
 	return d
+}
+
+func (d *Dashboard) setModeSync(mode string) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := d.source.SetMode(ctx, mode)
+	d.toastResult(err, "Mode switch failed", "Routing Mode", mode, "Updated")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
+}
+
+func (d *Dashboard) quickAddRouteSync(rule trectacore.RouteConfig) error {
+	if d.source == nil || d.routes == nil {
+		return nil
+	}
+	next := cloneSnapshot(d.routes.snapshot)
+	next.Routes = append([]trectacore.RouteConfig{rule}, next.Routes...)
+	return d.routes.applyPatch(next)
+}
+
+func (d *Dashboard) explainRouteSync(in router.Input) (trectacore.RouteExplanation, error) {
+	if d.source == nil {
+		return trectacore.RouteExplanation{}, fmt.Errorf("no active source")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return d.source.ExplainRoute(ctx, in)
+}
+
+func (d *Dashboard) selectGroupMemberSync(group, member string) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := d.source.SelectGroupMember(ctx, group, member)
+	d.toastResult(err, "Group select failed", "Group "+group, "Selected "+member, "Updated")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
+}
+
+func (d *Dashboard) benchmarkGroupSync(group string) (trectacore.GroupBenchmarkResult, error) {
+	if d.source == nil {
+		return trectacore.GroupBenchmarkResult{}, fmt.Errorf("no active source")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := d.source.BenchmarkGroup(ctx, group)
+	if err != nil {
+		d.toastResult(err, "Group benchmark failed", "", "", "")
+		return res, err
+	}
+	desc := fmt.Sprintf("%d tested", len(res.Results))
+	if res.Leader != "" {
+		desc = fmt.Sprintf("Leader: %s (%d tested)", res.Leader, len(res.Results))
+	}
+	d.toastResult(nil, "", "Group Benchmark ("+group+")", desc, "Updated")
+	if d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return res, nil
+}
+
+func (d *Dashboard) saveDiagramSync(layout map[string]config.DiagramNodePos) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return d.source.SaveDiagram(ctx, layout)
+}
+
+func (d *Dashboard) triggerLeakCheckAsync() {
+	if d.source == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := d.source.CheckLeaks(ctx)
+		if err != nil {
+			d.toastResult(err, "Leak check failed", "", "", "")
+			return
+		}
+		summary := fmt.Sprintf("Direct:%s -> Proxy:%s", emptyDash(res.DirectProbe.ExitIP), emptyDash(res.ProxyProbe.ExitIP))
+		if res.PotentialIPLeak {
+			d.toastResult(fmt.Errorf("%s (IPv6 direct=%v proxy=%v)", summary, res.IPv6Direct, res.IPv6Proxy), "Leak Detected", "", "", "")
+		} else {
+			d.toastResult(nil, "", "Leak Check OK", summary, "No IP leak detected")
+		}
+	}()
+}
+
+func (d *Dashboard) openAppPickerModal(selected []string, onPick func([]string)) window.Modal {
+	var observed []string
+	if d.traffic != nil {
+		observed = d.traffic.observedProcesses()
+	}
+	var running []process.Info
+	if d.source != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		running, _ = d.source.ListProcesses(ctx)
+	}
+	return newAppPickerModal(observed, running, selected, onPick)
 }
 
 func (d *Dashboard) triggerProbeAsync() {
@@ -570,6 +688,72 @@ func (d *Dashboard) OpenOmnibar() {
 			Description: "Persist live routes, outbounds, and SSRF policy to sidecar JSON",
 			Action: func() tea.Cmd {
 				return d.saveRoutesCmd(app)
+			},
+		},
+		{
+			Title:       "Mode: Rule (Follow Routing Rules)",
+			Description: "Switch global routing mode to RULE",
+			Action: func() tea.Cmd {
+				_ = d.setModeSync(trectacore.ModeRule)
+				return nil
+			},
+		},
+		{
+			Title:       "Mode: Global (All Traffic via Default)",
+			Description: "Switch global routing mode to GLOBAL",
+			Action: func() tea.Cmd {
+				_ = d.setModeSync(trectacore.ModeGlobal)
+				return nil
+			},
+		},
+		{
+			Title:       "Mode: Direct (Bypass All Proxies)",
+			Description: "Switch global routing mode to DIRECT",
+			Action: func() tea.Cmd {
+				_ = d.setModeSync(trectacore.ModeDirect)
+				return nil
+			},
+		},
+		{
+			Title:       "Toggle Visual Topology Diagram",
+			Description: "Switch Routes & Pools between Table and Drag&Drop Diagram",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes != nil {
+					d.routes.diagramMode = !d.routes.diagramMode
+					d.routes.syncDiagram()
+				}
+				return nil
+			},
+		},
+		{
+			Title:       "New Proxy Group (select / url-test / fallback)",
+			Description: "Create a smart proxy group with auto-filter or latency selection",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes == nil {
+					return nil
+				}
+				return window.ShowModal(d.routes.openAddGroupModal())
+			},
+		},
+		{
+			Title:       "Explain Route (What-If Simulator)",
+			Description: "Test which rule, proxy group, and outbound will handle a host/process",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabRoutes)
+				if d.routes == nil {
+					return nil
+				}
+				return window.ShowModal(d.routes.openExplainRouteModal())
+			},
+		},
+		{
+			Title:       "Check IP & IPv6 Leaks",
+			Description: "Compare Direct Exit IP vs Proxy Exit IP to detect leaks",
+			Action: func() tea.Cmd {
+				d.triggerLeakCheckAsync()
+				return nil
 			},
 		},
 		{
