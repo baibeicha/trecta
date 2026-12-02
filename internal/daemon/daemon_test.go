@@ -190,3 +190,34 @@ func TestDaemonFlectaLifecycleAndControlAPI(t *testing.T) {
 		t.Fatalf("expected 1 route after reload, got %+v", got.Routes)
 	}
 }
+
+func TestCollectTUNExcludeCIDRs(t *testing.T) {
+	cfg := trectacore.DefaultConfig()
+	cfg.TUN.ExcludeCIDRs = []string{"203.0.113.10/32"}
+	cfg.Outbounds = append(cfg.Outbounds, trectacore.OutboundConfig{
+		Name: "edge-http",
+		Type: "http",
+		Addr: "80.96.119.224:3128",
+	})
+	cfg.DNS.DefaultUpstreams = []string{"udp://1.1.1.1:53", "udp://127.0.0.1:5353"}
+
+	got := collectTUNExcludeCIDRs(context.Background(), cfg)
+	wantPresent := map[string]bool{
+		"203.0.113.10/32":  false,
+		"80.96.119.224/32": false,
+		"1.1.1.1/32":       false,
+	}
+	for _, c := range got {
+		if _, ok := wantPresent[c]; ok {
+			wantPresent[c] = true
+		}
+		if c == "127.0.0.1/32" {
+			t.Fatalf("loopback must not be added automatically to ExcludeCIDRs: %v", got)
+		}
+	}
+	for cidr, seen := range wantPresent {
+		if !seen {
+			t.Fatalf("missing expected excluded CIDR %s in %v", cidr, got)
+		}
+	}
+}

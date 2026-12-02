@@ -11,6 +11,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -436,14 +439,16 @@ func (d *Daemon) Init(ctx context.Context) error {
 	}
 
 	if cfg != nil && cfg.TUN.Enabled {
+		excludeCIDRs := collectTUNExcludeCIDRs(ctx, cfg)
 		runner, err := tun.NewRunner(tun.Config{
 			Name:          cfg.TUN.Name,
 			MTU:           cfg.TUN.MTU,
 			Addr:          cfg.TUN.Addr,
 			DNS:           cfg.TUN.DNS,
-			ExcludeCIDRs:  cfg.TUN.ExcludeCIDRs,
+			ExcludeCIDRs:  excludeCIDRs,
 			BypassDomains: cfg.TUN.BypassDomains,
 			FakeIPPrefix:  cfg.TUN.FakeIPPrefix,
+			DNSFallback:   d.engine.DNSResolver(),
 		}, d.engine)
 		if err != nil {
 			return fmt.Errorf("daemon: init tun: %w", err)
@@ -454,7 +459,7 @@ func (d *Daemon) Init(ctx context.Context) error {
 		d.mu.Lock()
 		d.tunRunner = runner
 		d.mu.Unlock()
-		d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr)
+		d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr, "exclude_cidrs", excludeCIDRs)
 	}
 
 	return nil
@@ -747,4 +752,81 @@ func exchangeToInteraction(ex mitm.Exchange) corevcr.Interaction {
 		Latency:     ex.Duration,
 		RecordedAt:  ex.Timestamp,
 	}
+}
+
+// collectTUNExcludeCIDRs returns user-configured ExcludeCIDRs plus /32 routes for
+// configured upstream proxies and DNS upstreams so split-default TUN routes
+// cannot create an egress routing loop.
+func collectTUNExcludeCIDRs(ctx context.Context, cfg *trectacore.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var out []string
+	addCIDR := func(c string) {
+		c = strings.TrimSpace(c)
+		if c != "" && !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	for _, c := range cfg.TUN.ExcludeCIDRs {
+		addCIDR(c)
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	addHostOrIP := func(raw string) {
+		host := extractHostFromTarget(raw)
+		if host == "" {
+			return
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			ip = ip.Unmap()
+			if ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() {
+				addCIDR(netip.PrefixFrom(ip, 32).String())
+			}
+			return
+		}
+		addrs, err := net.DefaultResolver.LookupNetIP(resolveCtx, "ip4", host)
+		if err != nil {
+			return
+		}
+		for _, ip := range addrs {
+			ip = ip.Unmap()
+			if ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() {
+				addCIDR(netip.PrefixFrom(ip, 32).String())
+			}
+		}
+	}
+
+	for _, ob := range cfg.Outbounds {
+		if ob.Addr != "" {
+			addHostOrIP(ob.Addr)
+		}
+	}
+	for _, u := range cfg.DNS.DefaultUpstreams {
+		addHostOrIP(u)
+	}
+	for _, rule := range cfg.DNS.Rules {
+		for _, u := range rule.Upstreams {
+			addHostOrIP(u)
+		}
+	}
+	return out
+}
+
+func extractHostFromTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			return u.Hostname()
+		}
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(s, "[]")
 }
