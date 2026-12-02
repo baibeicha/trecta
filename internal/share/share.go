@@ -15,18 +15,20 @@ import (
 
 // LinkItem describes a shareable endpoint or outbound URI.
 type LinkItem struct {
-	Name string `json:"name"`
-	Kind string `json:"kind"`
-	URI  string `json:"uri"`
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Scope string `json:"scope,omitempty"` // "listener" or "outbound"
+	URI   string `json:"uri"`
 }
 
 // Bundle aggregates PAC script, PAC URL, and shareable links.
 type Bundle struct {
-	Host      string     `json:"host"`
-	ProxyAddr string     `json:"proxy_addr"`
-	PACURL    string     `json:"pac_url,omitempty"`
-	PACScript string     `json:"pac_script"`
-	Links     []LinkItem `json:"links"`
+	Host         string     `json:"host"`
+	ProxyAddr    string     `json:"proxy_addr"`
+	PACURL       string     `json:"pac_url,omitempty"`
+	PACScript    string     `json:"pac_script"`
+	LoopbackOnly bool       `json:"loopback_only,omitempty"`
+	Links        []LinkItem `json:"links"`
 }
 
 // BuildBundle constructs a complete sharing bundle for cfg, adminAddr, and external host.
@@ -34,26 +36,38 @@ func BuildBundle(cfg *trectacore.Config, adminAddr, host string) Bundle {
 	if cfg == nil {
 		cfg = trectacore.DefaultConfig()
 	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		host = detectLANHost()
+	explicitHost := strings.TrimSpace(host)
+	resolvedHost := explicitHost
+	if resolvedHost == "" {
+		resolvedHost = detectLANHost()
 	}
 
-	proxyAddr := primaryListenerForHost(cfg, host)
+	loopbackOnly := explicitHost == "" && allListenersLoopback(cfg)
+	proxyHost := resolvedHost
+	if loopbackOnly {
+		proxyHost = "127.0.0.1"
+	}
+
+	proxyAddr := primaryListenerForHost(cfg, proxyHost)
 	pacURL := ""
 	if adminAddr != "" {
 		_, port, err := net.SplitHostPort(adminAddr)
 		if err == nil && port != "" {
-			pacURL = fmt.Sprintf("http://%s:%s/proxy.pac", formatHostForURL(host), port)
+			pacHost := resolvedHost
+			if loopbackOnly {
+				pacHost = "127.0.0.1"
+			}
+			pacURL = fmt.Sprintf("http://%s:%s/proxy.pac", formatHostForURL(pacHost), port)
 		}
 	}
 
 	return Bundle{
-		Host:      host,
-		ProxyAddr: proxyAddr,
-		PACURL:    pacURL,
-		PACScript: GeneratePAC(proxyAddr, cfg),
-		Links:     ExportLinks(cfg, host),
+		Host:         proxyHost,
+		ProxyAddr:    proxyAddr,
+		PACURL:       pacURL,
+		PACScript:    GeneratePAC(proxyAddr, cfg),
+		LoopbackOnly: loopbackOnly,
+		Links:        exportLinksWithMode(cfg, explicitHost, resolvedHost),
 	}
 }
 
@@ -95,46 +109,97 @@ func GeneratePAC(proxyAddr string, cfg *trectacore.Config) string {
 	return b.String()
 }
 
-// ExportLinks builds shareable URIs for configured listeners and outbounds.
+// ExportLinks builds deduplicated shareable URIs for configured listeners and outbounds.
 func ExportLinks(cfg *trectacore.Config, host string) []LinkItem {
+	explicit := strings.TrimSpace(host)
+	resolved := explicit
+	if resolved == "" {
+		resolved = "127.0.0.1"
+	}
+	return exportLinksWithMode(cfg, explicit, resolved)
+}
+
+func exportLinksWithMode(cfg *trectacore.Config, explicitHost, lanHost string) []LinkItem {
 	if cfg == nil {
 		return nil
 	}
-	if strings.TrimSpace(host) == "" {
-		host = "127.0.0.1"
-	}
 	var items []LinkItem
+	seen := make(map[string]struct{})
+	appendUnique := func(it LinkItem) {
+		key := it.Scope + "|" + it.Kind + "|" + it.URI
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		items = append(items, it)
+	}
+
 	for _, ln := range cfg.Listeners {
-		_, port, err := net.SplitHostPort(ln.Listen)
+		bindHost, port, err := net.SplitHostPort(ln.Listen)
 		if err != nil || port == "" {
 			continue
 		}
-		hp := net.JoinHostPort(host, port)
+		useHost := explicitHost
+		if useHost == "" {
+			if isWildcardHost(bindHost) {
+				useHost = lanHost
+			} else {
+				useHost = bindHost
+			}
+		}
+		hp := net.JoinHostPort(useHost, port)
 		name := ln.Name
 		if name == "" {
 			name = "listener"
 		}
 		typ := strings.ToLower(strings.TrimSpace(ln.Type))
 		if typ == "" || typ == "mixed" {
-			items = append(items,
-				LinkItem{Name: name + " (HTTP)", Kind: "http", URI: "http://" + hp},
-				LinkItem{Name: name + " (SOCKS5)", Kind: "socks5", URI: "socks5://" + hp},
-			)
+			appendUnique(LinkItem{Name: name + " (HTTP)", Kind: "http", Scope: "listener", URI: "http://" + hp})
+			appendUnique(LinkItem{Name: name + " (SOCKS5)", Kind: "socks5", Scope: "listener", URI: "socks5://" + hp})
 		} else {
-			items = append(items, LinkItem{Name: name, Kind: typ, URI: typ + "://" + hp})
+			appendUnique(LinkItem{Name: name, Kind: typ, Scope: "listener", URI: typ + "://" + hp})
 		}
 	}
 
 	for _, ob := range cfg.Outbounds {
 		if uri := outboundToURI(ob); uri != "" {
-			items = append(items, LinkItem{
-				Name: ob.Name,
-				Kind: strings.ToLower(ob.Type),
-				URI:  uri,
+			appendUnique(LinkItem{
+				Name:  ob.Name,
+				Kind:  strings.ToLower(ob.Type),
+				Scope: "outbound",
+				URI:   uri,
 			})
 		}
 	}
 	return items
+}
+
+func isWildcardHost(h string) bool {
+	h = strings.TrimSpace(h)
+	return h == "" || h == "0.0.0.0" || h == "::"
+}
+
+func allListenersLoopback(cfg *trectacore.Config) bool {
+	if cfg == nil || len(cfg.Listeners) == 0 {
+		return true
+	}
+	for _, ln := range cfg.Listeners {
+		h, _, err := net.SplitHostPort(ln.Listen)
+		if err != nil {
+			continue
+		}
+		if isWildcardHost(h) {
+			return false
+		}
+		ip := net.ParseIP(h)
+		if ip != nil && !ip.IsLoopback() {
+			return false
+		}
+		if ip == nil && !strings.EqualFold(h, "localhost") {
+			return false
+		}
+	}
+	return true
 }
 
 func outboundToURI(ob trectacore.OutboundConfig) string {

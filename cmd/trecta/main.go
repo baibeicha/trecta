@@ -476,6 +476,7 @@ func runShare(args []string) error {
 	host := fs.String("host", "", "LAN/public host IP or hostname for shared links and PAC")
 	pacOnly := fs.Bool("pac", false, "print generated proxy.pac script only")
 	qr := fs.Bool("qr", false, "render Unicode QR codes for shared links")
+	includeOutbounds := fs.Bool("outbounds", false, "also include upstream outbound URIs")
 	jsonOut := fs.Bool("json", false, "output share bundle as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -496,7 +497,11 @@ func runShare(args []string) error {
 		cfg = trectacore.DefaultConfig()
 	}
 
-	bundle := share.BuildBundle(cfg, "", *host)
+	adminAddr := strings.TrimSpace(os.Getenv("TRECTA_ADMIN"))
+	if adminAddr == "" {
+		adminAddr = "127.0.0.1:9091"
+	}
+	bundle := share.BuildBundle(cfg, adminAddr, *host)
 	if *pacOnly {
 		fmt.Print(bundle.PACScript)
 		return nil
@@ -512,12 +517,17 @@ func runShare(args []string) error {
 	if bundle.PACURL != "" {
 		fmt.Printf("PAC URL:    %s\n", bundle.PACURL)
 	}
-	fmt.Println()
-	if len(bundle.Links) == 0 {
-		fmt.Println("No shareable proxy listeners or outbounds configured.")
-		return nil
+	if bundle.LoopbackOnly {
+		fmt.Println("Note:       Listeners are bound to loopback (127.0.0.1/::1); bind 0.0.0.0:8080 or pass --host <LAN-IP> for other devices.")
 	}
+	fmt.Println()
+
+	shown := 0
 	for _, item := range bundle.Links {
+		if item.Scope == "outbound" && !*includeOutbounds {
+			continue
+		}
+		shown++
 		fmt.Printf("[%s] %s\n  %s\n", item.Kind, item.Name, item.URI)
 		if *qr {
 			art, err := share.RenderQRUnicode(item.URI)
@@ -527,6 +537,12 @@ func runShare(args []string) error {
 				fmt.Println(art)
 			}
 		}
+	}
+	if shown == 0 {
+		fmt.Println("No shareable proxy listeners configured.")
+	}
+	if !*includeOutbounds {
+		fmt.Println("\nTip: pass --outbounds to export upstream outbound URIs, or --qr for terminal QR codes.")
 	}
 	return nil
 }

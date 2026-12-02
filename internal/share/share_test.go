@@ -49,4 +49,10 @@ func TestBuildBundlePACLinksAndQR(t *testing.T) {
 	if err != nil || !strings.Contains(qr, "█") {
 		t.Fatalf("expected non-empty Unicode QR, err=%v len=%d", err, len(qr))
 	}
+
+	// Loopback-only listeners without explicit host stay on loopback and flag LoopbackOnly.
+	loopBundle := BuildBundle(cfg, "127.0.0.1:9091", "")
+	if !loopBundle.LoopbackOnly || !strings.HasPrefix(loopBundle.ProxyAddr, "127.0.0.1:") {
+		t.Fatalf("expected LoopbackOnly on 127.0.0.1, got %+v", loopBundle)
+	}
 }
