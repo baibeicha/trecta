@@ -98,7 +98,7 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 					s.loadErr = err.Error()
 				} else {
 					s.loadErr = ""
-					s.statusNote = "Layout saved"
+					s.statusNote = "Saved"
 				}
 			}
 		},
@@ -1392,9 +1392,9 @@ func (s *routesScreen) drawDiagramHeader(buf *buffer.Buffer, area buffer.Rect) {
 		txt string
 		col cell.Color
 	}{
-		{cols[0].X - s.diagram.panX, "① ROUTING RULES (top-down)", cell.ColorHex("#00FFAA")},
-		{cols[1].X - s.diagram.panX, "② PROXY GROUPS (pool/select)", cell.ColorHex("#00D2FF")},
-		{cols[2].X - s.diagram.panX, "③ OUTBOUNDS (exit & stats)", cell.ColorHex("#BD93F9")},
+		{cols[0].X - s.diagram.panX, "[1] ROUTING RULES (top-down)", cell.ColorHex("#00FFAA")},
+		{cols[1].X - s.diagram.panX, "[2] PROXY GROUPS (pool/select)", cell.ColorHex("#00D2FF")},
+		{cols[2].X - s.diagram.panX, "[3] OUTBOUNDS (exit & stats)", cell.ColorHex("#BD93F9")},
 	}
 	buf.SetString(area.X, y2, strings.Repeat("─", area.Width), cell.ColorHex("#3A3B52"), cell.DefaultColor(), cell.AttrNone)
 	for _, st := range stageTitles {

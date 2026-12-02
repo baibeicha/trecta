@@ -26,11 +26,9 @@ var (
 	colViolet    = cell.ColorHex("#BD93F9")
 	colMuted     = cell.Color256(243)
 	colWireDim   = cell.ColorHex("#565B7A")
+	colWireByp   = cell.ColorHex("#3E4259")
 	colBorder    = cell.ColorHex("#4A4B68")
 	colText      = cell.ColorHex("#D0D0E0")
-	colCardBg    = cell.Color256(235)
-	colCardSelBg = cell.Color256(236)
-	colCardHovBg = cell.Color256(237)
 )
 
 const (
@@ -95,11 +93,12 @@ const (
 
 const (
 	prioNone      uint8 = 0
-	prioDead      uint8 = 1
-	prioDim       uint8 = 2
-	prioActive    uint8 = 3
-	prioHover     uint8 = 4
-	prioHighlight uint8 = 5
+	prioBypassed  uint8 = 1
+	prioDead      uint8 = 2
+	prioDim       uint8 = 3
+	prioActive    uint8 = 4
+	prioHover     uint8 = 5
+	prioHighlight uint8 = 6
 )
 
 type metroCell struct {
@@ -772,17 +771,17 @@ func (v *diagramView) edgePriority(e diagramEdge) (prio uint8, fg cell.Color, bo
 	switch {
 	case e.highlight:
 		return prioHighlight, colCyan, true
-	case connectedToFocus && !e.dead && !e.bypassed:
+	case e.bypassed:
+		return prioBypassed, colWireByp, false
+	case e.dead:
+		return prioDead, colRed, false
+	case connectedToFocus:
 		if e.active {
 			return prioHover, colGreen, true
 		}
 		return prioHover, colCyan, false
-	case e.active && !e.dead && !e.bypassed:
+	case e.active:
 		return prioActive, colGreen, true
-	case e.dead:
-		return prioDead, colRed, false
-	case e.bypassed || e.dashed:
-		return prioDim, colWireDim, false
 	default:
 		return prioDim, colWireDim, false
 	}
@@ -867,16 +866,18 @@ func (v *diagramView) drawMetroWires(buf *buffer.Buffer, area buffer.Rect) {
 		}
 	}
 
-	// Track edge counts in each corridor so parallel wires take staggered X lanes and never collapse onto one line.
+	// Track vertical trunk lanes per corridor so parallel bending wires sit neatly centered and spaced.
 	type resolvedEdge struct {
-		edge diagramEdge
-		sx   int
-		sy   int
-		dx   int
-		dy   int
-		prio uint8
-		fg   cell.Color
-		bold bool
+		edge   diagramEdge
+		sx     int
+		sy     int
+		dx     int
+		dy     int
+		srcCol int
+		dstCol int
+		prio   uint8
+		fg     cell.Color
+		bold   bool
 	}
 	resolved := make([]resolvedEdge, 0, len(v.edges))
 	for _, e := range v.edges {
@@ -884,9 +885,13 @@ func (v *diagramView) drawMetroWires(buf *buffer.Buffer, area buffer.Rect) {
 		if !ok {
 			continue
 		}
+		srcNode, _ := v.findNode(e.srcID)
+		dstNode, _ := v.findNode(e.dstID)
 		prio, fg, bold := v.edgePriority(e)
 		resolved = append(resolved, resolvedEdge{
-			edge: e, sx: sx + 1, sy: sy, dx: dx - 1, dy: dy, prio: prio, fg: fg, bold: bold,
+			edge: e, sx: sx + 1, sy: sy, dx: dx - 1, dy: dy,
+			srcCol: srcNode.col, dstCol: dstNode.col,
+			prio: prio, fg: fg, bold: bold,
 		})
 	}
 	// Draw low-priority wires before high-priority wires.
@@ -897,32 +902,48 @@ func (v *diagramView) drawMetroWires(buf *buffer.Buffer, area buffer.Rect) {
 		return a.sy - b.sy
 	})
 
-	for idx, re := range resolved {
+	corridorLaneCount := make(map[int]int)
+	for _, re := range resolved {
 		sx, sy, dx, dy := re.sx, re.sy, re.dx, re.dy
 		if sx <= dx {
+			if sy == dy {
+				setGrid(sx, sy, dirE, re.prio, re.fg, re.bold, 0)
+				drawH(sx, dx, sy, re.prio, re.fg, re.bold)
+				setGrid(dx, dy, dirW, re.prio, re.fg, re.bold, '▸')
+				continue
+			}
 			span := dx - sx
 			var trunkX int
 			if span <= 1 {
 				trunkX = sx
 			} else {
-				laneSpan := max(1, span-2)
-				// Spread vertical trunks across the channel so parallel cables stay readable.
-				offset := (idx * 2) % laneSpan
-				trunkX = sx + 1 + offset
+				corridorKey := re.srcCol*10 + re.dstCol
+				lane := corridorLaneCount[corridorKey]
+				corridorLaneCount[corridorKey] = lane + 1
+				mid := sx + span/2
+				// Center the first bending wire in the corridor, alternating -2/+2 outwards for subsequent lanes.
+				delta := 0
+				if lane > 0 {
+					step := ((lane + 1) / 2) * 2
+					if lane%2 == 1 {
+						delta = -step
+					} else {
+						delta = step
+					}
+				}
+				trunkX = clampInt(mid+delta, sx+1, dx-1)
 			}
 			setGrid(sx, sy, dirE, re.prio, re.fg, re.bold, 0)
-			if sy == dy {
-				drawH(sx, dx, sy, re.prio, re.fg, re.bold)
-			} else {
-				drawH(sx, trunkX, sy, re.prio, re.fg, re.bold)
-				drawV(trunkX, sy, dy, re.prio, re.fg, re.bold)
-				drawH(trunkX, dx, dy, re.prio, re.fg, re.bold)
-			}
+			drawH(sx, trunkX, sy, re.prio, re.fg, re.bold)
+			drawV(trunkX, sy, dy, re.prio, re.fg, re.bold)
+			drawH(trunkX, dx, dy, re.prio, re.fg, re.bold)
 			setGrid(dx, dy, dirW, re.prio, re.fg, re.bold, '▸')
 		} else {
 			// Reverse flow (user dragged dst card to the left of src card): clean U-detour around middle Y.
-			exitX := sx + 2 + (idx%3)*2
-			enterX := dx - 2 - (idx%3)*2
+			lane := corridorLaneCount[99]
+			corridorLaneCount[99] = lane + 1
+			exitX := sx + 2 + (lane%3)*2
+			enterX := dx - 2 - (lane%3)*2
 			midY := (sy + dy) / 2
 			if midY == sy {
 				midY = sy + 3
@@ -1193,12 +1214,7 @@ func (v *diagramView) drawNodeCard(buf *buffer.Buffer, area buffer.Rect, n diagr
 	isValidDrop := (v.wireDragging && isValidConnection(v.wireSrc, n.id)) || (v.connectMode && isValidConnection(v.connectSrc, n.id))
 	isSnap := v.wireDragging && v.wireSnapID == n.id
 
-	bg := colCardBg
-	if selected {
-		bg = colCardSelBg
-	} else if hovered || isSnap {
-		bg = colCardHovBg
-	}
+	bg := cell.DefaultColor()
 
 	borderFg := colBorder
 	titleFg := colText
@@ -1230,9 +1246,11 @@ func (v *diagramView) drawNodeCard(buf *buffer.Buffer, area buffer.Rect, n diagr
 
 	titleLabel := " " + n.title + " "
 	if hi {
-		titleLabel = " ★ " + n.title + " "
+		titleLabel = " * " + n.title + " "
 	} else if isSnap {
 		titleLabel = " ▸ DROP: " + n.title + " "
+	} else if selected {
+		titleLabel = " > " + n.title + " "
 	}
 
 	if r.X >= area.X && r.Y >= area.Y && r.Right() <= area.Right() && r.Bottom() <= area.Bottom() {
@@ -1287,9 +1305,8 @@ func (v *diagramView) drawNodeCard(buf *buffer.Buffer, area buffer.Rect, n diagr
 			v.drawCardLine(buf, area, textX, r.Y+2, innerW, "▸ "+emptyDash(dest), destCol, bg, cell.AttrBold)
 
 		case nodeGroup:
-			icon := strategyIcon(n.strategy)
 			leaderDisp := emptyDash(n.leader)
-			hdr := fmt.Sprintf("%s %s · lead:%s", icon, n.strategy, leaderDisp)
+			hdr := fmt.Sprintf("[%s] ▸ %s", n.strategy, leaderDisp)
 			v.drawCardLine(buf, area, textX, r.Y+1, innerW, hdr, colCyan, bg, cell.AttrBold)
 
 			shown := min(len(n.members), diagramMaxMems)
@@ -1429,13 +1446,13 @@ func (v *diagramView) drawNodeCard(buf *buffer.Buffer, area buffer.Rect, n diagr
 func strategyIcon(strat string) string {
 	switch strings.ToLower(strat) {
 	case "url-test", "least-latency":
-		return "⚡"
+		return ">>"
 	case "select":
-		return "🎯"
+		return "::"
 	case "fallback":
-		return "🛡"
+		return "<>"
 	default:
-		return "⚖"
+		return "=="
 	}
 }
 

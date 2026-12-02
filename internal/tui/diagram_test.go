@@ -343,3 +343,53 @@ func TestDiagramViewRoutesScreenToolbarAndMetro(t *testing.T) {
 		t.Fatalf("expected clicking mode pill to cycle to global, got %q", modeSet)
 	}
 }
+
+func TestDiagramViewUserRoutesRepro(t *testing.T) {
+	routes := daemon.RoutesSnapshot{
+		Mode:            trectacore.ModeGlobal,
+		DefaultOutbound: "my-pool",
+		Routes: []trectacore.RouteConfig{
+			{Match: trectacore.MatchRule{Subjects: []string{"socks"}}, Outbound: "my-socks"},
+			{Match: trectacore.MatchRule{Subjects: []string{"http"}}, Outbound: "my-http"},
+			{Match: trectacore.MatchRule{Subjects: []string{"pool"}}, Outbound: "my-pool"},
+		},
+		Outbounds: []trectacore.OutboundConfig{
+			{Name: "my-http", Type: "http"},
+			{Name: "my-socks", Type: "socks5"},
+			{
+				Name: "my-pool",
+				Type: "pool",
+				Pool: &trectacore.PoolConfig{
+					Strategy: "least-latency",
+					Members:  []string{"my-socks"},
+				},
+			},
+		},
+		Latencies: map[string]trectacore.ProbeResult{
+			"my-socks": {Outbound: "my-socks", OK: false, Error: "err"},
+		},
+		Diagram: map[string]config.DiagramNodePos{
+			"default:policy":    {X: 3, Y: 16},
+			"group:my-pool":     {X: 37, Y: 18},
+			"outbound:my-http":  {X: 87, Y: 6},
+			"outbound:my-socks": {X: 86, Y: 1},
+			"rule:0":            {X: 2, Y: 1},
+			"rule:1":            {X: 2, Y: 6},
+			"rule:2":            {X: 2, Y: 11},
+		},
+	}
+
+	rs := newRoutesScreen(nil, nil)
+	rs.diagramMode = true
+	_, _ = rs.Update(routesMsg{routes: routes})
+	rs.diagram.selectedID = "group:my-pool"
+	buf := buffer.NewBuffer(118, 28)
+	rs.View(&tea.Frame{Buffer: buf})
+	txt := renderRectText(buf, 118, 28)
+	t.Logf("\n%s", txt)
+	for _, want := range []string{"MODE:GLOBAL", "Catch-All (Default)", "least-latency", "my-socks", "my-http", "my-pool"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected user routes diagram to contain %q\n%s", want, txt)
+		}
+	}
+}
