@@ -93,6 +93,7 @@ func main() {
 
 type daemonFlags struct {
 	configPath string
+	envPath    string
 	listenAddr string
 	adminAddr  string
 	allowLocal bool
@@ -108,6 +109,7 @@ type daemonFlags struct {
 func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to YAML/JSON config file (defaults to trecta.yaml/config.yaml if present)")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env in working or config directory)")
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "proxy listen address")
 	adminAddr := fs.String("admin", "127.0.0.1:9091", "Control API / flecta HTTP listen address")
 	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32 (dev only)")
@@ -121,6 +123,7 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	}
 	out := daemonFlags{
 		configPath: *cfgPath,
+		envPath:    *envPath,
 		listenAddr: *listenAddr,
 		adminAddr:  *adminAddr,
 		allowLocal: *allowLocal,
@@ -143,8 +146,15 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 
 func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 	resolvedPath, hasConfig := config.ResolvePath(flags.configPath)
+	envPath, envCount, err := config.LoadDotEnv(flags.envPath, resolvedPath)
+	if err != nil {
+		return nil, err
+	}
+	if envPath != "" {
+		slog.Info("loaded .env file", "path", envPath, "vars", envCount)
+	}
+
 	var cfg *trectacore.Config
-	var err error
 	if hasConfig {
 		cfg, err = config.Load(resolvedPath)
 		if err != nil {
@@ -183,6 +193,8 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 			ListenAddr:     listenAddr,
 			ListenOverride: flags.listenSet,
 			ConfigPath:     resolvedPath,
+			EnvPath:        envPath,
+			EnvExplicit:    flags.envPath != "",
 			Config:         cfg,
 			SysProxy:       flags.sysProxy,
 			TUN:            flags.tun,
@@ -244,10 +256,14 @@ func runTUI(args []string) error {
 func runValidate(args []string) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to YAML/JSON config file")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env if omitted)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	resolved, ok := config.ResolvePath(*cfgPath)
+	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
+		return err
+	}
 	if !ok {
 		if err := trectacore.DefaultConfig().Validate(); err != nil {
 			return err
@@ -332,6 +348,7 @@ func runExec(args []string) error {
 	replay := fs.Bool("replay", false, "replay HTTP traffic from VCR store")
 	vcrDB := fs.String("vcr-db", "trecta-vcr.sqlite", "SQLite VCR database path")
 	cfgPath := fs.String("config", "", "optional config file")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env if omitted)")
 	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -349,6 +366,9 @@ func runExec(args []string) error {
 	}
 
 	resolved, hasConfig := config.ResolvePath(*cfgPath)
+	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
+		return err
+	}
 	var cfg *trectacore.Config
 	var err error
 	if hasConfig {
@@ -458,5 +478,9 @@ Commands:
   exec        Run a command through trecta with VCR record/replay
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
+
+Flags (start/serve/validate/exec):
+  --config path   Path to trecta YAML/JSON file (auto-discovers trecta.yaml)
+  --env path      Path to .env file (auto-discovers .env in cwd or config dir)
 `)
 }

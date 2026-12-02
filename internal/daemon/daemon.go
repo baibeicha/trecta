@@ -35,6 +35,8 @@ type Options struct {
 	ListenAddr     string
 	ListenOverride bool
 	ConfigPath     string
+	EnvPath        string
+	EnvExplicit    bool
 	Config         *trectacore.Config
 	SysProxy       bool
 	TUN            bool
@@ -69,6 +71,8 @@ type Daemon struct {
 	log         *slog.Logger
 	listenAddrs []string
 	configPath  string
+	envPath     string
+	envExplicit bool
 	vcrStore    corevcr.Store
 	sysMgr      *sysproxy.Manager
 
@@ -163,6 +167,8 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		log:         log,
 		listenAddrs: listenAddrs,
 		configPath:  opts.ConfigPath,
+		envPath:     opts.EnvPath,
+		envExplicit: opts.EnvExplicit,
 		vcrStore:    vcrStore,
 		sysMgr:      sysproxy.NewManager(""),
 		cfg:         cfg,
@@ -340,6 +346,13 @@ func (d *Daemon) ReloadConfig(cfg *trectacore.Config) error {
 // or re-applies the active in-memory configuration.
 func (d *Daemon) ReloadFromFile() error {
 	if d.configPath != "" {
+		explicitEnv := ""
+		if d.envExplicit {
+			explicitEnv = d.envPath
+		}
+		if _, _, err := config.LoadDotEnv(explicitEnv, d.configPath); err != nil {
+			return err
+		}
 		cfg, err := config.Load(d.configPath)
 		if err != nil {
 			return err

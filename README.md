@@ -30,7 +30,7 @@ go run ./cmd/trecta version
 
 ## Пример конфигурации (`trecta.yaml`)
 
-Поддерживается подстановка переменных окружения `${ENV_VAR}` и `${ENV_VAR:default}`.
+Поддерживается подстановка переменных окружения `${ENV_VAR}` и `${ENV_VAR:default}`, а также автоматическая загрузка `.env` из рабочей директории (или каталога конфига) и явный флаг `--env path/to/.env` в `start`, `serve`, `validate` и `exec`.
 
 ```yaml
 trecta:
