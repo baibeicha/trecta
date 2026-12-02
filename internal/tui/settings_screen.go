@@ -1,0 +1,1084 @@
+package tui
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/baibeicha/goatui/pkg/core/buffer"
+	"github.com/baibeicha/goatui/pkg/core/cell"
+	"github.com/baibeicha/goatui/pkg/driver/input"
+	"github.com/baibeicha/goatui/pkg/layout"
+	"github.com/baibeicha/goatui/pkg/style"
+	"github.com/baibeicha/goatui/pkg/tea"
+	"github.com/baibeicha/goatui/pkg/widgets"
+	"github.com/baibeicha/goatui/pkg/window"
+	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trectacore"
+)
+
+const defaultSettingsLeftPct = 60
+
+type settingRow struct {
+	id          string
+	category    string
+	name        string
+	value       func(s daemon.SettingsSnapshot) string
+	badgeColor  func(s daemon.SettingsSnapshot) (cell.Color, bool)
+	description string
+	onToggle    func(s *settingsScreen) tea.Cmd
+	onActivate  func(s *settingsScreen) tea.Cmd
+}
+
+type settingsScreen struct {
+	window.BaseScreen
+
+	onRefresh   func()
+	onApply     func(daemon.SettingsSnapshot) error
+	onSave      func() (string, error)
+	onInstallCA func() (string, error)
+	onReload    func() error
+
+	snapshot   daemon.SettingsSnapshot
+	hasSnap    bool
+	errText    string
+	statusNote string
+
+	rows      []settingRow
+	table     *resizableTable
+	leftPct   int
+	panes     paneLayout
+	lastArea  buffer.Rect
+	dblClick  doubleClickTracker
+}
+
+func newSettingsScreen(
+	onRefresh func(),
+	onApply func(daemon.SettingsSnapshot) error,
+	onSave func() (string, error),
+	onInstallCA func() (string, error),
+	onReload func() error,
+) *settingsScreen {
+	s := &settingsScreen{
+		onRefresh:   onRefresh,
+		onApply:     onApply,
+		onSave:      onSave,
+		onInstallCA: onInstallCA,
+		onReload:    onReload,
+		leftPct:     defaultSettingsLeftPct,
+		dblClick:    newDoubleClickTracker(),
+	}
+	s.rows = buildSettingRows()
+
+	cols := []widgets.TableColumn{
+		{Title: "Group", Width: 10, Align: widgets.AlignLeft},
+		{Title: "Setting / Mode", Flex: 1, MinWidth: 22, Align: widgets.AlignLeft},
+		{Title: "Current Value", Width: 24, Align: widgets.AlignLeft},
+	}
+	s.table = newResizableTable(cols).
+		SetTotalRows(len(s.rows)).
+		SetBorder(widgets.TableBorderClean).
+		SetBorderStyle(style.NewStyle().Foreground(cell.ColorHex("#4A4B68"))).
+		SetHeaderStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00D2FF"))).
+		SetRowStyle(style.NewStyle().Foreground(cell.ColorHex("#D0D0E0"))).
+		SetSelectedStyle(style.NewStyle().Bold(true).Foreground(cell.ColorHex("#00FFAA")).Background(cell.Color256(236))).
+		SetSelectionPrefix("> ").
+		SetPadding(1)
+
+	s.table.SetRowProvider(func(row int) []string {
+		if row < 0 || row >= len(s.rows) {
+			return []string{"", "", ""}
+		}
+		item := s.rows[row]
+		val := "-"
+		if s.hasSnap && item.value != nil {
+			val = item.value(s.snapshot)
+		}
+		return []string{item.category, item.name, val}
+	})
+
+	s.table.SetCellRenderer(func(buf *buffer.Buffer, col widgets.TableColumn, cellRect buffer.Rect, rowIndex int, colIndex int, selected bool) bool {
+		if rowIndex < 0 || rowIndex >= len(s.rows) {
+			return false
+		}
+		item := s.rows[rowIndex]
+		bg := cell.DefaultColor()
+		mod := cell.AttrNone
+		if selected {
+			bg = cell.Color256(236)
+			mod = cell.AttrBold
+		}
+		switch colIndex {
+		case 0:
+			fg := cell.ColorHex("#7D56F4")
+			if item.category == "ACTION" {
+				fg = cell.ColorHex("#FFB86C")
+			}
+			txt := item.category
+			if selected {
+				txt = "> " + txt
+			}
+			widgets.RenderCellText(buf, cellRect, txt, col.Align, 1, fg, bg, mod)
+			return true
+		case 2:
+			if item.badgeColor == nil || !s.hasSnap {
+				return false
+			}
+			fg, custom := item.badgeColor(s.snapshot)
+			if !custom {
+				return false
+			}
+			val := "-"
+			if item.value != nil {
+				val = item.value(s.snapshot)
+			}
+			widgets.RenderCellText(buf, cellRect, val, col.Align, 1, fg, bg, mod|cell.AttrBold)
+			return true
+		default:
+			return false
+		}
+	})
+
+	return s
+}
+
+func buildSettingRows() []settingRow {
+	return []settingRow{
+		{
+			id:       "mode_sysproxy",
+			category: "MODE",
+			name:     "Windows System Proxy",
+			value: func(s daemon.SettingsSnapshot) string {
+				return onOffLabel(s.SysProxy.Enabled)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.SysProxy.Enabled }),
+			description: "Toggles WinINET system proxy in HKCU and broadcasts InternetSetOptionW immediately (no Admin required). Restored automatically on trecta shutdown.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.SysProxy.Enabled = !snap.SysProxy.Enabled
+				})
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.SysProxy.Enabled = !snap.SysProxy.Enabled
+				})
+			},
+		},
+		{
+			id:       "mode_tun",
+			category: "MODE",
+			name:     "TUN Virtual Interface (Wintun)",
+			value: func(s daemon.SettingsSnapshot) string {
+				return onOffLabel(s.TUN.Enabled)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.TUN.Enabled }),
+			description: "Starts or stops the zero-CGO Wintun + gVisor + Fake-IP (198.18.0.0/15) adapter live. Requires Administrator privileges on Windows.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.TUN.Enabled = !snap.TUN.Enabled
+				})
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.TUN.Enabled = !snap.TUN.Enabled
+				})
+			},
+		},
+		{
+			id:       "mode_mitm",
+			category: "MODE",
+			name:     "MITM TLS Inspection",
+			value: func(s daemon.SettingsSnapshot) string {
+				return onOffLabel(s.MITM.Enabled)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.MITM.Enabled }),
+			description: "Intercepts HTTPS CONNECT tunnels using trecta's local ECDSA P-256 Root CA for URLRegex/Header routing and /api/v1/captures HAR export.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.MITM.Enabled = !snap.MITM.Enabled
+				})
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.MITM.Enabled = !snap.MITM.Enabled
+				})
+			},
+		},
+		{
+			id:       "mode_vcr",
+			category: "MODE",
+			name:     "VCR Record / Replay Mode",
+			value: func(s daemon.SettingsSnapshot) string {
+				return emptyOrOff(strings.ToUpper(s.VCR.Mode))
+			},
+			badgeColor: func(s daemon.SettingsSnapshot) (cell.Color, bool) {
+				m := strings.ToLower(strings.TrimSpace(s.VCR.Mode))
+				if m == "" || m == "off" {
+					return cell.ColorHex("#7A7A9A"), true
+				}
+				return cell.ColorHex("#00D2FF"), true
+			},
+			description: "Cycles VCR HTTP persistence mode between off -> record -> replay -> auto using SQLite or JSON store.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.cycleVCRMode()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.cycleVCRMode()
+			},
+		},
+		{
+			id:       "mode_chaos",
+			category: "MODE",
+			name:     "Chaos Fault Injection",
+			value: func(s daemon.SettingsSnapshot) string {
+				if s.ChaosDisabled {
+					return "OFF"
+				}
+				return fmt.Sprintf("ON (%d rules)", s.ChaosRulesCount)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return !s.ChaosDisabled }),
+			description: "Enables or disables active chaos.rules (latency jitter, drops, HTTP 429/502/503 injection, rate limiting).",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.ChaosDisabled = !snap.ChaosDisabled
+				})
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.ChaosDisabled = !snap.ChaosDisabled
+				})
+			},
+		},
+		{
+			id:       "core_default_outbound",
+			category: "CORE",
+			name:     "Default Outbound",
+			value: func(s daemon.SettingsSnapshot) string {
+				return emptyDash(s.DefaultOutbound)
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#00FFAA"), true
+			},
+			description: "Default outbound used when no routing rule matches. Press Space to cycle or Enter to select in a modal.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.cycleDefaultOutbound()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openDefaultOutboundModal())
+			},
+		},
+		{
+			id:       "core_listeners",
+			category: "CORE",
+			name:     "Proxy Listeners",
+			value: func(s daemon.SettingsSnapshot) string {
+				return formatListenerSummary(s.Listeners)
+			},
+			description: "Inbound HTTP/SOCKS4/SOCKS5 listeners (e.g. 127.0.0.1:8080, [::1]:8080). Enter to edit and rebind live.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openListenersModal())
+			},
+		},
+		{
+			id:       "core_timeouts",
+			category: "CORE",
+			name:     "Dial / Idle Timeouts & Ring Buffer",
+			value: func(s daemon.SettingsSnapshot) string {
+				return fmt.Sprintf("%s / %s / %d", s.DialTimeout, s.IdleTimeout, s.RingBufferSize)
+			},
+			description: "Engine dial_timeout, idle_timeout, and telemetry ring_buffer_size.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openEngineTuningModal())
+			},
+		},
+		{
+			id:       "ssrf_private",
+			category: "SSRF",
+			name:     "Deny Private Networks",
+			value: func(s daemon.SettingsSnapshot) string {
+				return onOffLabel(s.SSRF.DenyPrivateNetworks)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.SSRF.DenyPrivateNetworks }),
+			description: "Blocks dialing RFC1918/loopback/link-local targets after DNS resolution (unless listed in allow_cidrs).",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.SSRF.DenyPrivateNetworks = !snap.SSRF.DenyPrivateNetworks
+				})
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+					snap.SSRF.DenyPrivateNetworks = !snap.SSRF.DenyPrivateNetworks
+				})
+			},
+		},
+		{
+			id:       "ssrf_cidrs",
+			category: "SSRF",
+			name:     "Allow & Deny CIDRs",
+			value: func(s daemon.SettingsSnapshot) string {
+				return fmt.Sprintf("allow=%d deny=%d", len(s.SSRF.AllowCIDRs), len(s.SSRF.DenyCIDRs))
+			},
+			description: "Configure explicit SSRF allow_cidrs and deny_cidrs.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openSSRFSettingsModal())
+			},
+		},
+		{
+			id:       "dns_config",
+			category: "DNS",
+			name:     "Split-DNS Upstreams & DoH",
+			value: func(s daemon.SettingsSnapshot) string {
+				if len(s.DNS.DefaultUpstreams) == 0 {
+					return "system default"
+				}
+				return strings.Join(s.DNS.DefaultUpstreams, ", ")
+			},
+			description: "Configure DNS upstream servers (udp://, tcp://, tls://, https://), cache TTL bounds, query timeout, and DoH GET mode.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openDNSModal())
+			},
+		},
+		{
+			id:       "sysproxy_cfg",
+			category: "SYSPROXY",
+			name:     "System Proxy Bypass List",
+			value: func(s daemon.SettingsSnapshot) string {
+				return emptyDash(strings.Join(s.SysProxy.Bypass, ", "))
+			},
+			description: "Semicolon/comma list of hosts bypassing Windows System Proxy (e.g. localhost, 127.*, 10.*, <local>).",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openSysProxyModal())
+			},
+		},
+		{
+			id:       "tun_cfg",
+			category: "TUN",
+			name:     "TUN Adapter & Routes Settings",
+			value: func(s daemon.SettingsSnapshot) string {
+				return fmt.Sprintf("%s %s mtu=%d", emptyDash(s.TUN.Name), emptyDash(s.TUN.Addr), s.TUN.MTU)
+			},
+			description: "Configure Wintun interface name, MTU, CIDR address, DNS IP, ExcludeCIDRs, Fake-IP prefix, and BypassDomains.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openTUNModal())
+			},
+		},
+		{
+			id:       "mitm_cfg",
+			category: "MITM",
+			name:     "MITM CA Paths & Bypass List",
+			value: func(s daemon.SettingsSnapshot) string {
+				return fmt.Sprintf("bypass=%d cap=%dB", len(s.MITM.BypassDomains)+len(s.MITM.BypassSuffixes), s.MITM.MaxCaptureBytes)
+			},
+			description: "Configure MITM CA cert/key paths, bypass domains/suffixes (e.g. .apple.com, .bank), and max captured body size.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openMITMModal())
+			},
+		},
+		{
+			id:       "vcr_cfg",
+			category: "VCR",
+			name:     "VCR SQLite & JSON Paths",
+			value: func(s daemon.SettingsSnapshot) string {
+				if s.VCR.DBPath != "" {
+					return s.VCR.DBPath
+				}
+				return emptyDash(s.VCR.JSONPath)
+			},
+			description: "Configure VCR mode (off|record|replay|auto), SQLite db_path, and JSON cassette path.",
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openVCRModal())
+			},
+		},
+		{
+			id:       "act_install_ca",
+			category: "ACTION",
+			name:     "Install MITM Root CA (Windows Root Store)",
+			value: func(daemon.SettingsSnapshot) string {
+				return "[Enter / I]"
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#FFB86C"), true
+			},
+			description: "Generates trecta ECDSA P-256 Root CA if missing and installs it into the current user's Trusted Root Certification Authorities store.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.triggerInstallCA()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.triggerInstallCA()
+			},
+		},
+		{
+			id:       "act_save",
+			category: "ACTION",
+			name:     "Save Settings & Routes Override (.routes.json)",
+			value: func(s daemon.SettingsSnapshot) string {
+				if s.OverridePath != "" {
+					return s.OverridePath
+				}
+				return "[Enter / W]"
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#00FF88"), true
+			},
+			description: "Persists live settings, modes, outbounds, and rules to sidecar JSON without modifying YAML comments or .env secrets.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.triggerSave()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.triggerSave()
+			},
+		},
+		{
+			id:       "act_reload",
+			category: "ACTION",
+			name:     "Reload Config & .env From Disk",
+			value: func(daemon.SettingsSnapshot) string {
+				return "[Enter / R]"
+			},
+			badgeColor: func(daemon.SettingsSnapshot) (cell.Color, bool) {
+				return cell.ColorHex("#00D2FF"), true
+			},
+			description: "Reloads trecta YAML, .env variables, and saved overrides from disk.",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.triggerReload()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.triggerReload()
+			},
+		},
+	}
+}
+
+func onOffLabel(b bool) string {
+	if b {
+		return "ON"
+	}
+	return "OFF"
+}
+
+func boolBadgeColor(fn func(daemon.SettingsSnapshot) bool) func(daemon.SettingsSnapshot) (cell.Color, bool) {
+	return func(s daemon.SettingsSnapshot) (cell.Color, bool) {
+		if fn(s) {
+			return cell.ColorHex("#00FF88"), true
+		}
+		return cell.ColorHex("#7A7A9A"), true
+	}
+}
+
+func (s *settingsScreen) cloneSnap() daemon.SettingsSnapshot {
+	cp := s.snapshot
+	cp.Listeners = append([]trectacore.ListenerConfig(nil), s.snapshot.Listeners...)
+	cp.SSRF.AllowCIDRs = append([]string(nil), s.snapshot.SSRF.AllowCIDRs...)
+	cp.SSRF.DenyCIDRs = append([]string(nil), s.snapshot.SSRF.DenyCIDRs...)
+	cp.DNS.DefaultUpstreams = append([]string(nil), s.snapshot.DNS.DefaultUpstreams...)
+	cp.DNS.Rules = append([]trectacore.DNSRuleConfig(nil), s.snapshot.DNS.Rules...)
+	cp.MITM.BypassDomains = append([]string(nil), s.snapshot.MITM.BypassDomains...)
+	cp.MITM.BypassSuffixes = append([]string(nil), s.snapshot.MITM.BypassSuffixes...)
+	cp.TUN.ExcludeCIDRs = append([]string(nil), s.snapshot.TUN.ExcludeCIDRs...)
+	cp.TUN.BypassDomains = append([]string(nil), s.snapshot.TUN.BypassDomains...)
+	cp.SysProxy.Bypass = append([]string(nil), s.snapshot.SysProxy.Bypass...)
+	cp.OutboundNames = append([]string(nil), s.snapshot.OutboundNames...)
+	return cp
+}
+
+func (s *settingsScreen) applySnapshot(next daemon.SettingsSnapshot) error {
+	if s.onApply != nil {
+		if err := s.onApply(next); err != nil {
+			s.errText = err.Error()
+			s.statusNote = ""
+			return err
+		}
+	}
+	s.errText = ""
+	s.statusNote = "Applied live (press W to save override)"
+	s.snapshot = next
+	s.hasSnap = true
+	if s.onRefresh != nil {
+		s.onRefresh()
+	}
+	return nil
+}
+
+func (s *settingsScreen) mutateAndApply(fn func(*daemon.SettingsSnapshot)) tea.Cmd {
+	next := s.cloneSnap()
+	fn(&next)
+	_ = s.applySnapshot(next)
+	return nil
+}
+
+func (s *settingsScreen) cycleVCRMode() tea.Cmd {
+	modes := []string{"off", "record", "replay", "auto"}
+	cur := strings.ToLower(strings.TrimSpace(s.snapshot.VCR.Mode))
+	idx := slices.Index(modes, cur)
+	nextMode := modes[(idx+1)%len(modes)]
+	return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+		snap.VCR.Mode = nextMode
+	})
+}
+
+func (s *settingsScreen) cycleDefaultOutbound() tea.Cmd {
+	choices := s.snapshot.OutboundNames
+	if len(choices) == 0 {
+		choices = []string{"direct", "block"}
+	}
+	idx := slices.Index(choices, s.snapshot.DefaultOutbound)
+	nextOb := choices[(idx+1)%len(choices)]
+	return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+		snap.DefaultOutbound = nextOb
+	})
+}
+
+func (s *settingsScreen) triggerSave() tea.Cmd {
+	if s.onSave == nil {
+		return nil
+	}
+	path, err := s.onSave()
+	if err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+		return nil
+	}
+	s.errText = ""
+	if path != "" {
+		s.statusNote = "Saved: " + path
+	} else {
+		s.statusNote = "Saved override"
+	}
+	return nil
+}
+
+func (s *settingsScreen) triggerInstallCA() tea.Cmd {
+	if s.onInstallCA == nil {
+		return nil
+	}
+	path, err := s.onInstallCA()
+	if err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+		return nil
+	}
+	s.errText = ""
+	s.statusNote = "CA installed: " + path
+	return nil
+}
+
+func (s *settingsScreen) triggerReload() tea.Cmd {
+	if s.onReload == nil {
+		if s.onRefresh != nil {
+			s.onRefresh()
+		}
+		return nil
+	}
+	if err := s.onReload(); err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+		return nil
+	}
+	s.errText = ""
+	s.statusNote = "Reloaded config from disk"
+	if s.onRefresh != nil {
+		s.onRefresh()
+	}
+	return nil
+}
+
+func (s *settingsScreen) openDefaultOutboundModal() window.Modal {
+	choices := append([]string(nil), s.snapshot.OutboundNames...)
+	if len(choices) == 0 {
+		choices = []string{"direct", "block"}
+	}
+	fields := []formField{
+		{key: "outbound", label: "DefaultOutbound", kind: fieldSelect, value: s.snapshot.DefaultOutbound, options: choices},
+	}
+	return newFormModal(" Default Outbound ", fields, func(vals map[string]formField) error {
+		next := s.cloneSnap()
+		next.DefaultOutbound = vals["outbound"].value
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openListenersModal() window.Modal {
+	fields := []formField{
+		{
+			key:   "listeners",
+			label: "Listeners",
+			kind:  fieldText,
+			value: formatListenerSpecList(s.snapshot.Listeners),
+			hint:  "CSV of name=type@addr or addr (e.g. mixed-v4=mixed@127.0.0.1:8080, mixed-v6=mixed@[::1]:8080)",
+		},
+	}
+	return newFormModal(" Proxy Listeners ", fields, func(vals map[string]formField) error {
+		parsed, err := parseListenerSpecList(vals["listeners"].value)
+		if err != nil {
+			return err
+		}
+		next := s.cloneSnap()
+		next.Listeners = parsed
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openEngineTuningModal() window.Modal {
+	fields := []formField{
+		{key: "dial", label: "DialTimeout", kind: fieldText, value: s.snapshot.DialTimeout.String(), hint: "e.g. 10s"},
+		{key: "idle", label: "IdleTimeout", kind: fieldText, value: s.snapshot.IdleTimeout.String(), hint: "e.g. 90s"},
+		{key: "ring", label: "RingBufferSize", kind: fieldText, value: strconv.Itoa(s.snapshot.RingBufferSize), hint: "e.g. 200"},
+	}
+	return newFormModal(" Engine Tuning ", fields, func(vals map[string]formField) error {
+		dial, err := time.ParseDuration(strings.TrimSpace(vals["dial"].value))
+		if err != nil || dial <= 0 {
+			return fmt.Errorf("invalid dial_timeout %q", vals["dial"].value)
+		}
+		idle, err := time.ParseDuration(strings.TrimSpace(vals["idle"].value))
+		if err != nil || idle <= 0 {
+			return fmt.Errorf("invalid idle_timeout %q", vals["idle"].value)
+		}
+		ring, err := strconv.Atoi(strings.TrimSpace(vals["ring"].value))
+		if err != nil || ring <= 0 {
+			return fmt.Errorf("invalid ring_buffer_size %q", vals["ring"].value)
+		}
+		next := s.cloneSnap()
+		next.DialTimeout = dial
+		next.IdleTimeout = idle
+		next.RingBufferSize = ring
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openSSRFSettingsModal() window.Modal {
+	fields := []formField{
+		{key: "deny_priv", label: "DenyPrivateNetworks", kind: fieldBool, boolVal: s.snapshot.SSRF.DenyPrivateNetworks},
+		{key: "allow", label: "AllowCIDRs", kind: fieldText, value: strings.Join(s.snapshot.SSRF.AllowCIDRs, ", "), hint: "e.g. 127.0.0.1/32"},
+		{key: "deny", label: "DenyCIDRs", kind: fieldText, value: strings.Join(s.snapshot.SSRF.DenyCIDRs, ", "), hint: "e.g. 169.254.169.254/32"},
+	}
+	return newFormModal(" SSRF Protection ", fields, func(vals map[string]formField) error {
+		next := s.cloneSnap()
+		next.SSRF.DenyPrivateNetworks = vals["deny_priv"].boolVal
+		next.SSRF.AllowCIDRs = splitCSV(vals["allow"].value)
+		next.SSRF.DenyCIDRs = splitCSV(vals["deny"].value)
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openDNSModal() window.Modal {
+	fields := []formField{
+		{key: "upstreams", label: "DefaultUpstreams", kind: fieldText, value: strings.Join(s.snapshot.DNS.DefaultUpstreams, ", "), hint: "e.g. udp://1.1.1.1:53, https://dns.google/dns-query"},
+		{key: "min_ttl", label: "MinTTL", kind: fieldText, value: s.snapshot.DNS.MinTTL.String(), hint: "e.g. 5s (0 for default)"},
+		{key: "max_ttl", label: "MaxTTL", kind: fieldText, value: s.snapshot.DNS.MaxTTL.String(), hint: "e.g. 5m (0 for default)"},
+		{key: "timeout", label: "QueryTimeout", kind: fieldText, value: s.snapshot.DNS.QueryTimeout.String(), hint: "e.g. 3s"},
+		{key: "doh_get", label: "DoHUseGET", kind: fieldBool, boolVal: s.snapshot.DNS.DoHUseGET},
+	}
+	return newFormModal(" Split-DNS Settings ", fields, func(vals map[string]formField) error {
+		minTTL, err := parseOptionalDuration(vals["min_ttl"].value)
+		if err != nil {
+			return fmt.Errorf("min_ttl: %w", err)
+		}
+		maxTTL, err := parseOptionalDuration(vals["max_ttl"].value)
+		if err != nil {
+			return fmt.Errorf("max_ttl: %w", err)
+		}
+		qt, err := parseOptionalDuration(vals["timeout"].value)
+		if err != nil {
+			return fmt.Errorf("query_timeout: %w", err)
+		}
+		next := s.cloneSnap()
+		next.DNS.DefaultUpstreams = splitCSV(vals["upstreams"].value)
+		next.DNS.MinTTL = minTTL
+		next.DNS.MaxTTL = maxTTL
+		next.DNS.QueryTimeout = qt
+		next.DNS.DoHUseGET = vals["doh_get"].boolVal
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openSysProxyModal() window.Modal {
+	fields := []formField{
+		{key: "enabled", label: "Enabled", kind: fieldBool, boolVal: s.snapshot.SysProxy.Enabled},
+		{key: "bypass", label: "Bypass List", kind: fieldText, value: strings.Join(s.snapshot.SysProxy.Bypass, ", "), hint: "e.g. localhost, 127.*, 10.*, <local>"},
+	}
+	return newFormModal(" Windows System Proxy ", fields, func(vals map[string]formField) error {
+		next := s.cloneSnap()
+		next.SysProxy.Enabled = vals["enabled"].boolVal
+		next.SysProxy.Bypass = splitCSV(vals["bypass"].value)
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openTUNModal() window.Modal {
+	mtuStr := "1500"
+	if s.snapshot.TUN.MTU > 0 {
+		mtuStr = strconv.Itoa(s.snapshot.TUN.MTU)
+	}
+	fields := []formField{
+		{key: "enabled", label: "Enabled", kind: fieldBool, boolVal: s.snapshot.TUN.Enabled},
+		{key: "name", label: "Adapter Name", kind: fieldText, value: emptyFallback(s.snapshot.TUN.Name, "trecta0"), hint: "e.g. trecta0"},
+		{key: "mtu", label: "MTU", kind: fieldText, value: mtuStr, hint: "e.g. 1500"},
+		{key: "addr", label: "Adapter CIDR", kind: fieldText, value: emptyFallback(s.snapshot.TUN.Addr, "198.18.0.1/15"), hint: "e.g. 198.18.0.1/15"},
+		{key: "dns", label: "DNS IP", kind: fieldText, value: s.snapshot.TUN.DNS, hint: "blank = auto (198.18.0.2)"},
+		{key: "exclude", label: "ExcludeCIDRs", kind: fieldText, value: strings.Join(s.snapshot.TUN.ExcludeCIDRs, ", "), hint: "e.g. 80.96.119.224/32"},
+		{key: "bypass", label: "BypassDomains", kind: fieldText, value: strings.Join(s.snapshot.TUN.BypassDomains, ", "), hint: "domains bypassing Fake-IP"},
+		{key: "fakeip", label: "FakeIPPrefix", kind: fieldText, value: s.snapshot.TUN.FakeIPPrefix, hint: "default 198.18.0.0/15"},
+	}
+	return newFormModal(" TUN Adapter (Wintun) ", fields, func(vals map[string]formField) error {
+		mtu, err := strconv.Atoi(strings.TrimSpace(vals["mtu"].value))
+		if err != nil || mtu <= 0 {
+			return fmt.Errorf("invalid mtu %q", vals["mtu"].value)
+		}
+		next := s.cloneSnap()
+		next.TUN.Enabled = vals["enabled"].boolVal
+		next.TUN.Name = strings.TrimSpace(vals["name"].value)
+		next.TUN.MTU = mtu
+		next.TUN.Addr = strings.TrimSpace(vals["addr"].value)
+		next.TUN.DNS = strings.TrimSpace(vals["dns"].value)
+		next.TUN.ExcludeCIDRs = splitCSV(vals["exclude"].value)
+		next.TUN.BypassDomains = splitCSV(vals["bypass"].value)
+		next.TUN.FakeIPPrefix = strings.TrimSpace(vals["fakeip"].value)
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openMITMModal() window.Modal {
+	fields := []formField{
+		{key: "enabled", label: "Enabled", kind: fieldBool, boolVal: s.snapshot.MITM.Enabled},
+		{key: "cert", label: "CertPath", kind: fieldText, value: s.snapshot.MITM.CertPath, hint: "blank = auto managed CA"},
+		{key: "key", label: "KeyPath", kind: fieldText, value: s.snapshot.MITM.KeyPath, hint: "blank = auto managed CA key"},
+		{key: "domains", label: "BypassDomains", kind: fieldText, value: strings.Join(s.snapshot.MITM.BypassDomains, ", "), hint: "exact hosts not decrypted"},
+		{key: "suffixes", label: "BypassSuffixes", kind: fieldText, value: strings.Join(s.snapshot.MITM.BypassSuffixes, ", "), hint: "e.g. .apple.com, .bank"},
+		{key: "cap", label: "MaxCaptureBytes", kind: fieldText, value: strconv.Itoa(s.snapshot.MITM.MaxCaptureBytes), hint: "e.g. 65536"},
+	}
+	return newFormModal(" MITM TLS Inspection ", fields, func(vals map[string]formField) error {
+		capBytes := 0
+		if raw := strings.TrimSpace(vals["cap"].value); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				return fmt.Errorf("invalid max_capture_bytes %q", raw)
+			}
+			capBytes = v
+		}
+		next := s.cloneSnap()
+		next.MITM.Enabled = vals["enabled"].boolVal
+		next.MITM.CertPath = strings.TrimSpace(vals["cert"].value)
+		next.MITM.KeyPath = strings.TrimSpace(vals["key"].value)
+		next.MITM.BypassDomains = splitCSV(vals["domains"].value)
+		next.MITM.BypassSuffixes = splitCSV(vals["suffixes"].value)
+		next.MITM.MaxCaptureBytes = capBytes
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) openVCRModal() window.Modal {
+	modes := []string{"off", "record", "replay", "auto"}
+	cur := strings.ToLower(strings.TrimSpace(s.snapshot.VCR.Mode))
+	if cur == "" {
+		cur = "off"
+	}
+	fields := []formField{
+		{key: "mode", label: "Mode", kind: fieldSelect, value: cur, options: modes},
+		{key: "db", label: "SQLite DBPath", kind: fieldText, value: s.snapshot.VCR.DBPath, hint: "e.g. trecta-vcr.sqlite"},
+		{key: "json", label: "JSONPath", kind: fieldText, value: s.snapshot.VCR.JSONPath, hint: "optional JSON cassette path"},
+	}
+	return newFormModal(" VCR Record / Replay ", fields, func(vals map[string]formField) error {
+		next := s.cloneSnap()
+		next.VCR.Mode = vals["mode"].value
+		next.VCR.DBPath = strings.TrimSpace(vals["db"].value)
+		next.VCR.JSONPath = strings.TrimSpace(vals["json"].value)
+		return s.applySnapshot(next)
+	})
+}
+
+func (s *settingsScreen) Init() tea.Cmd { return nil }
+
+func (s *settingsScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.KeyMsg:
+		if msg.Key.IsRelease() {
+			return s, nil
+		}
+		switch msg.Key.Type {
+		case input.KeyUp:
+			s.table.ScrollUp(1)
+		case input.KeyDown:
+			s.table.ScrollDown(1)
+		case input.KeyPgUp:
+			s.table.ScrollUp(10)
+		case input.KeyPgDown:
+			s.table.ScrollDown(10)
+		case input.KeySpace:
+			if item, ok := s.selectedItem(); ok {
+				if item.onToggle != nil {
+					return s, item.onToggle(s)
+				}
+				if item.onActivate != nil {
+					return s, item.onActivate(s)
+				}
+			}
+		case input.KeyEnter:
+			if item, ok := s.selectedItem(); ok {
+				if item.onActivate != nil {
+					return s, item.onActivate(s)
+				}
+				if item.onToggle != nil {
+					return s, item.onToggle(s)
+				}
+			}
+		case input.KeyRune:
+			switch msg.Key.Rune {
+			case 'k':
+				s.table.ScrollUp(1)
+			case 'j':
+				s.table.ScrollDown(1)
+			case 'w':
+				return s, s.triggerSave()
+			case 'i':
+				return s, s.triggerInstallCA()
+			case 'r':
+				return s, s.triggerReload()
+			case '[':
+				s.leftPct = clampInt(s.leftPct-3, 35, 80)
+			case ']':
+				s.leftPct = clampInt(s.leftPct+3, 35, 80)
+			case '0':
+				s.leftPct = defaultSettingsLeftPct
+				s.table.ResetCols()
+			case ',':
+				s.table.PrevCol()
+			case '.':
+				s.table.NextCol()
+			case '<':
+				s.table.ResizeActiveCol(-2)
+			case '>':
+				s.table.ResizeActiveCol(2)
+			case '=':
+				s.table.ResetCols()
+			}
+		}
+
+	case tea.MouseMsg:
+		if s.table.IsDraggingCol() {
+			s.table.HandleMouse(msg, s.lastArea)
+			return s, nil
+		}
+		if s.panes.handleMouse(msg, func(d paneDivider, x, _ int) {
+			if d.id == "settings_split" && d.container.Width > 0 {
+				s.leftPct = clampInt((x-d.container.X)*100/d.container.Width, 35, 80)
+			}
+		}) {
+			return s, nil
+		}
+		if handled, clickedRow := s.table.HandleMouse(msg, s.lastArea); handled {
+			if clickedRow >= 0 && s.dblClick.click(clickedRow) {
+				if item, ok := s.selectedItem(); ok {
+					if item.onActivate != nil {
+						return s, item.onActivate(s)
+					}
+					if item.onToggle != nil {
+						return s, item.onToggle(s)
+					}
+				}
+			}
+			return s, nil
+		}
+
+	case settingsMsg:
+		if msg.err != "" {
+			s.errText = msg.err
+		} else {
+			s.errText = ""
+			s.snapshot = msg.settings
+			s.hasSnap = true
+		}
+	}
+	return s, nil
+}
+
+func (s *settingsScreen) selectedItem() (settingRow, bool) {
+	idx := s.table.Selected()
+	if idx < 0 || idx >= len(s.rows) {
+		return settingRow{}, false
+	}
+	return s.rows[idx], true
+}
+
+func (s *settingsScreen) View(f *tea.Frame) {
+	area := frameArea(f)
+	if area.IsEmpty() {
+		return
+	}
+
+	rows := layout.SplitVertical(area, layout.Flex(1), layout.Fixed(1))
+	cols := layout.SplitHorizontal(rows[0], layout.Percent(s.leftPct), layout.Flex(1))
+
+	s.panes.resetDividers()
+	div := paneDivider{
+		id:          "settings_split",
+		orientation: dividerVertical,
+		rect:        buffer.NewRect(cols[1].X, cols[0].Y, 1, cols[0].Height),
+		container:   rows[0],
+	}
+	s.panes.addDivider(div)
+
+	leftBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(cell.ColorHex("#00FFAA"))
+	leftBox.Draw(f.Buffer, cols[0], "")
+	drawBorderTitle(f.Buffer, cols[0], " Settings & Operating Modes ", cell.ColorHex("#00FFAA"))
+	s.lastArea = cols[0].Inset(1, 1)
+	if !s.lastArea.IsEmpty() {
+		s.table.Draw(f.Buffer, s.lastArea)
+	}
+
+	rightBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(cell.ColorHex("#7D56F4"))
+	rightBox.Draw(f.Buffer, cols[1], "")
+	drawBorderTitle(f.Buffer, cols[1], " Inspector & Live Summary ", cell.ColorHex("#7D56F4"))
+	rightInner := cols[1].Inset(1, 1)
+	if !rightInner.IsEmpty() {
+		s.renderInspector(f.Buffer, rightInner)
+	}
+
+	if s.panes.isDragging("settings_split") {
+		drawDividerHighlight(f.Buffer, div)
+	}
+
+	footerText := " Space:Toggle | Enter:Edit | W:Save | I:InstallCA | R:Reload | [/]:Split | </>:Col | 0:Reset | /:Omni"
+	f.Buffer.SetString(rows[1].X, rows[1].Y, footerText, cell.Color256(245), cell.Color256(234), 0)
+}
+
+func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
+	var lines []renderedLine
+	add := func(text string, color cell.Color, bold bool) {
+		for _, w := range wrapText(text, max(12, r.Width-2)) {
+			lines = append(lines, renderedLine{text: w, color: color, bold: bold})
+		}
+	}
+
+	if s.hasSnap {
+		add("ACTIVE MODES", cell.ColorHex("#00D2FF"), true)
+		add(fmt.Sprintf("  SysProxy: %-4s | TUN:  %s", onOffLabel(s.snapshot.SysProxy.Enabled), onOffLabel(s.snapshot.TUN.Enabled)), cell.ColorHex("#00FF88"), false)
+		add(fmt.Sprintf("  MITM:     %-4s | VCR:  %s", onOffLabel(s.snapshot.MITM.Enabled), emptyOrOff(s.snapshot.VCR.Mode)), cell.ColorHex("#00D2FF"), false)
+		add(fmt.Sprintf("  Chaos:    %-4s | Def:  %s", onOffLabel(!s.snapshot.ChaosDisabled), emptyDash(s.snapshot.DefaultOutbound)), cell.ColorHex("#FFB86C"), false)
+		add("", cell.DefaultColor(), false)
+		add("FILES & RUNTIME", cell.ColorHex("#00D2FF"), true)
+		add("  Config:   "+emptyDash(s.snapshot.ConfigPath), cell.ColorHex("#D0D0E0"), false)
+		add("  Override: "+emptyDash(s.snapshot.OverridePath), cell.ColorHex("#D0D0E0"), false)
+		add("  Env File: "+emptyDash(s.snapshot.EnvPath), cell.ColorHex("#D0D0E0"), false)
+		add("  Listen:   "+formatListenerSummary(s.snapshot.Listeners), cell.ColorHex("#D0D0E0"), false)
+	} else {
+		add("Loading settings...", cell.Color256(245), false)
+	}
+
+	if item, ok := s.selectedItem(); ok {
+		add("", cell.DefaultColor(), false)
+		add("SELECTED SETTING", cell.ColorHex("#00FFAA"), true)
+		add("  "+item.name, cell.ColorHex("#FFFFFF"), true)
+		if s.hasSnap && item.value != nil {
+			add("  Value: "+item.value(s.snapshot), cell.ColorHex("#00FFAA"), false)
+		}
+		add("  "+item.description, cell.ColorHex("#D0D0E0"), false)
+	}
+
+	if s.errText != "" {
+		add("", cell.DefaultColor(), false)
+		add("ERROR: "+s.errText, cell.ColorHex("#FF5555"), true)
+	} else if s.statusNote != "" {
+		add("", cell.DefaultColor(), false)
+		add("STATUS: "+s.statusNote, cell.ColorHex("#00FF88"), true)
+	}
+
+	for i := 0; i < r.Height && i < len(lines); i++ {
+		mod := cell.AttrNone
+		if lines[i].bold {
+			mod = cell.AttrBold
+		}
+		buf.SetString(r.X+1, r.Y+i, lines[i].text, lines[i].color, cell.DefaultColor(), mod)
+	}
+}
+
+func formatListenerSummary(listeners []trectacore.ListenerConfig) string {
+	if len(listeners) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(listeners))
+	for _, ln := range listeners {
+		if ln.Listen != "" {
+			parts = append(parts, ln.Listen)
+		}
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatListenerSpecList(listeners []trectacore.ListenerConfig) string {
+	parts := make([]string, 0, len(listeners))
+	for _, ln := range listeners {
+		t := emptyFallback(ln.Type, "mixed")
+		n := emptyFallback(ln.Name, t)
+		parts = append(parts, fmt.Sprintf("%s=%s@%s", n, t, ln.Listen))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func parseListenerSpecList(raw string) ([]trectacore.ListenerConfig, error) {
+	items := splitCSV(raw)
+	if len(items) == 0 {
+		return nil, fmt.Errorf("at least one listener is required")
+	}
+	out := make([]trectacore.ListenerConfig, 0, len(items))
+	for i, item := range items {
+		name := fmt.Sprintf("listener-%d", i+1)
+		typ := "mixed"
+		addr := item
+		if lhs, rhs, ok := strings.Cut(item, "="); ok {
+			if trimmed := strings.TrimSpace(lhs); trimmed != "" {
+				name = trimmed
+			}
+			addr = strings.TrimSpace(rhs)
+		}
+		if tPart, aPart, ok := strings.Cut(addr, "@"); ok {
+			if trimmed := strings.TrimSpace(tPart); trimmed != "" {
+				typ = strings.ToLower(trimmed)
+			}
+			addr = strings.TrimSpace(aPart)
+		}
+		if addr == "" {
+			return nil, fmt.Errorf("empty listener address in %q", item)
+		}
+		out = append(out, trectacore.ListenerConfig{
+			Name:   name,
+			Type:   typ,
+			Listen: addr,
+		})
+	}
+	return out, nil
+}
+
+func parseOptionalDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" || s == "0s" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	return d, nil
+}
+
+func emptyFallback(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func drawBorderTitle(buf *buffer.Buffer, box buffer.Rect, title string, fg cell.Color) {
+	if buf == nil || title == "" || box.Width <= 4 {
+		return
+	}
+	maxW := box.Width - 4
+	if len(title) > maxW {
+		title = title[:maxW]
+	}
+	buf.SetString(box.X+2, box.Y, title, fg, cell.DefaultColor(), cell.AttrBold)
+}

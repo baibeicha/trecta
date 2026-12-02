@@ -15,18 +15,20 @@ import (
 )
 
 const (
-	TabTraffic = "traffic"
-	TabRoutes  = "routes"
+	TabTraffic  = "traffic"
+	TabRoutes   = "routes"
+	TabSettings = "settings"
 )
 
 // Dashboard implements fgui.TabProvider and coordinates trecta's Traffic,
-// Routes & Pools, and Omnibar screens inside a flecta/goatui Host.
+// Routes & Pools, Settings, and Omnibar screens inside a flecta/goatui Host.
 type Dashboard struct {
 	source DataSource
 	sender fgui.Sender
 
-	traffic *trafficScreen
-	routes  *routesScreen
+	traffic  *trafficScreen
+	routes   *routesScreen
+	settings *settingsScreen
 
 	mu  sync.Mutex
 	app *goatui.App
@@ -98,7 +100,72 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 		}
 		return path, nil
 	})
+	d.settings = newSettingsScreen(
+		refresh,
+		d.applySettingsSync,
+		func() (string, error) {
+			if d.source == nil {
+				return "", nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			path, err := d.source.SaveSettings(ctx)
+			d.toastResult(err, "Save failed", "Settings saved", path, "Saved override file")
+			if err == nil && d.sender != nil {
+				go d.source.Refresh(context.Background(), d.sender)
+			}
+			return path, err
+		},
+		func() (string, error) {
+			if d.source == nil {
+				return "", nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			path, err := d.source.InstallCA(ctx)
+			d.toastResult(err, "CA install failed", "Root CA installed", path, "User Trusted Root updated")
+			return path, err
+		},
+		func() error {
+			if d.source == nil {
+				return nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := d.source.Reload(ctx)
+			d.toastResult(err, "Reload failed", "Config reloaded", "", "Active routes and settings updated")
+			return err
+		},
+	)
 	return d
+}
+
+func (d *Dashboard) applySettingsSync(patch daemon.SettingsSnapshot) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := d.source.UpdateSettings(ctx, patch)
+	d.toastResult(err, "Settings update failed", "Settings applied", "", "Modes and engine updated live")
+	return err
+}
+
+func (d *Dashboard) toastResult(err error, errTitle, okTitle, okDesc, fallbackDesc string) {
+	d.mu.Lock()
+	app := d.app
+	d.mu.Unlock()
+	if app == nil {
+		return
+	}
+	if err != nil {
+		app.ToastError(errTitle, err.Error())
+		return
+	}
+	if okDesc == "" {
+		okDesc = fallbackDesc
+	}
+	app.ToastSuccess(okTitle, okDesc)
 }
 
 // NewDirectDashboard constructs a Dashboard for `trecta start` using the
@@ -115,6 +182,7 @@ func (d *Dashboard) RegisterTabs(app *goatui.App) {
 
 	app.AddTabScreen(TabTraffic, "Traffic", d.traffic)
 	app.AddTabScreen(TabRoutes, "Routes & Pools", d.routes)
+	app.AddTabScreen(TabSettings, "Settings", d.settings)
 
 	app.SetStatus("trecta", d.source.Label())
 	app.OnKeyRune('/', func() {
@@ -164,6 +232,17 @@ func (d *Dashboard) OpenOmnibar() {
 		sysTitle = "Disable Windows System Proxy"
 	}
 
+	tunTitle := "Enable TUN Virtual Interface (Wintun)"
+	mitmTitle := "Enable MITM TLS Inspection"
+	if d.settings != nil && d.settings.hasSnap {
+		if d.settings.snapshot.TUN.Enabled {
+			tunTitle = "Disable TUN Virtual Interface (Wintun)"
+		}
+		if d.settings.snapshot.MITM.Enabled {
+			mitmTitle = "Disable MITM TLS Inspection"
+		}
+	}
+
 	items := []window.OmniItem{
 		{
 			Title:       "Switch to Traffic",
@@ -180,6 +259,15 @@ func (d *Dashboard) OpenOmnibar() {
 			Route:       "/routes",
 			Action: func() tea.Cmd {
 				app.SetActiveTab(TabRoutes)
+				return nil
+			},
+		},
+		{
+			Title:       "Switch to Settings",
+			Description: "Configure modes (SysProxy/TUN/MITM/VCR/Chaos), DNS, SSRF, and listeners",
+			Route:       "/settings",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabSettings)
 				return nil
 			},
 		},
@@ -204,6 +292,53 @@ func (d *Dashboard) OpenOmnibar() {
 			Description: "Toggle OS WinINET / system proxy configuration live",
 			Action: func() tea.Cmd {
 				return d.toggleSysProxyCmd(app, toggleSysEnable)
+			},
+		},
+		{
+			Title:       tunTitle,
+			Description: "Start or stop Wintun virtual adapter + Fake-IP routing live",
+			Action: func() tea.Cmd {
+				if d.settings != nil && d.settings.hasSnap {
+					return d.settings.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+						snap.TUN.Enabled = !snap.TUN.Enabled
+					})
+				}
+				app.SetActiveTab(TabSettings)
+				return nil
+			},
+		},
+		{
+			Title:       mitmTitle,
+			Description: "Enable or disable HTTPS MITM interception using local CA",
+			Action: func() tea.Cmd {
+				if d.settings != nil && d.settings.hasSnap {
+					return d.settings.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
+						snap.MITM.Enabled = !snap.MITM.Enabled
+					})
+				}
+				app.SetActiveTab(TabSettings)
+				return nil
+			},
+		},
+		{
+			Title:       "Cycle VCR Mode (off/record/replay/auto)",
+			Description: "Switch HTTP VCR recording and replay mode live",
+			Action: func() tea.Cmd {
+				if d.settings != nil && d.settings.hasSnap {
+					return d.settings.cycleVCRMode()
+				}
+				app.SetActiveTab(TabSettings)
+				return nil
+			},
+		},
+		{
+			Title:       "Install MITM Root CA (Windows)",
+			Description: "Initialize and install trecta Root CA into User Trusted Root",
+			Action: func() tea.Cmd {
+				if d.settings != nil {
+					return d.settings.triggerInstallCA()
+				}
+				return nil
 			},
 		},
 		{
@@ -252,6 +387,10 @@ func (d *Dashboard) OpenOmnibar() {
 			Action: func() tea.Cmd {
 				if d.routes != nil {
 					d.routes.resetLayout()
+				}
+				if d.settings != nil {
+					d.settings.leftPct = defaultSettingsLeftPct
+					d.settings.table.ResetCols()
 				}
 				if d.traffic != nil {
 					_, _ = d.traffic.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: '0'}})

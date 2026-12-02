@@ -24,6 +24,11 @@ type routesMsg struct {
 	err    string
 }
 
+type settingsMsg struct {
+	settings daemon.SettingsSnapshot
+	err      string
+}
+
 type clearTrafficMsg struct{}
 
 type refreshRequestMsg struct{}

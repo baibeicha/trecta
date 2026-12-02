@@ -31,6 +31,9 @@ type DataSource interface {
 	UpdateRoutes(ctx context.Context, patch daemon.RoutesSnapshot) error
 	SaveRoutes(ctx context.Context) (string, error)
 	SetSysProxy(ctx context.Context, enable bool) (bool, error)
+	UpdateSettings(ctx context.Context, patch daemon.SettingsSnapshot) error
+	SaveSettings(ctx context.Context) (string, error)
+	InstallCA(ctx context.Context) (string, error)
 }
 
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
@@ -85,6 +88,7 @@ func (s *DirectSource) Start(ctx context.Context, sender fgui.Sender) error {
 				if sender != nil && s.daemon != nil {
 					sender.Send(statusMsg{snap: s.daemon.Snapshot()})
 					sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
+					sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
 				}
 			}
 		}
@@ -115,6 +119,7 @@ func (s *DirectSource) Refresh(_ context.Context, sender fgui.Sender) {
 	}
 	sender.Send(statusMsg{snap: s.daemon.Snapshot()})
 	sender.Send(routesMsg{routes: s.daemon.RoutesInfo()})
+	sender.Send(settingsMsg{settings: s.daemon.SettingsInfo()})
 	if eng := s.daemon.Engine(); eng != nil {
 		sender.Send(trafficSnapshotMsg{events: eng.RecentEvents(200)})
 	}
@@ -146,6 +151,27 @@ func (s *DirectSource) SetSysProxy(_ context.Context, enable bool) (bool, error)
 		return false, fmt.Errorf("no active daemon")
 	}
 	return s.daemon.ToggleSysProxy(enable)
+}
+
+func (s *DirectSource) UpdateSettings(_ context.Context, patch daemon.SettingsSnapshot) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ApplySettingsUpdate(patch)
+}
+
+func (s *DirectSource) SaveSettings(_ context.Context) (string, error) {
+	if s.daemon == nil {
+		return "", fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SaveRoutesOverride()
+}
+
+func (s *DirectSource) InstallCA(_ context.Context) (string, error) {
+	if s.daemon == nil {
+		return "", fmt.Errorf("no active daemon")
+	}
+	return s.daemon.InstallUserCA()
 }
 
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
@@ -250,87 +276,96 @@ func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Send
 		return
 	}
 	sender.Send(routesMsg{routes: routes})
+
+	var settings daemon.SettingsSnapshot
+	if err := s.getJSON(reqCtx, "/api/v1/settings", &settings); err != nil {
+		sender.Send(settingsMsg{err: err.Error()})
+		return
+	}
+	sender.Send(settingsMsg{settings: settings})
 }
 
 func (s *RemoteSource) Reload(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/reload", nil)
-	if err != nil {
-		return err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
+	return s.postJSON(ctx, "/api/v1/reload", nil, nil)
 }
 
 func (s *RemoteSource) UpdateRoutes(ctx context.Context, patch daemon.RoutesSnapshot) error {
-	data, err := json.Marshal(patch)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/routes", bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return nil
+	return s.postJSON(ctx, "/api/v1/routes", patch, nil)
 }
 
 func (s *RemoteSource) SaveRoutes(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/routes/save", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
 	var out struct {
 		Path string `json:"path"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if err := s.postJSON(ctx, "/api/v1/routes/save", nil, &out); err != nil {
+		return "", err
+	}
 	return out.Path, nil
 }
 
 func (s *RemoteSource) SetSysProxy(ctx context.Context, enable bool) (bool, error) {
-	payload, _ := json.Marshal(map[string]bool{"enabled": enable})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+"/api/v1/sysproxy", bytes.NewReader(payload))
-	if err != nil {
-		return false, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
 	var out struct {
 		Enabled bool `json:"enabled"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if err := s.postJSON(ctx, "/api/v1/sysproxy", map[string]bool{"enabled": enable}, &out); err != nil {
+		return false, err
+	}
 	return out.Enabled, nil
+}
+
+func (s *RemoteSource) UpdateSettings(ctx context.Context, patch daemon.SettingsSnapshot) error {
+	return s.postJSON(ctx, "/api/v1/settings", patch, nil)
+}
+
+func (s *RemoteSource) SaveSettings(ctx context.Context) (string, error) {
+	var out struct {
+		Path string `json:"path"`
+	}
+	if err := s.postJSON(ctx, "/api/v1/settings/save", nil, &out); err != nil {
+		return "", err
+	}
+	return out.Path, nil
+}
+
+func (s *RemoteSource) InstallCA(ctx context.Context) (string, error) {
+	var out struct {
+		CertPath string `json:"cert_path"`
+	}
+	if err := s.postJSON(ctx, "/api/v1/ca/install", nil, &out); err != nil {
+		return "", err
+	}
+	return out.CertPath, nil
+}
+
+func (s *RemoteSource) postJSON(ctx context.Context, path string, reqBody any, dst any) error {
+	var body io.Reader
+	if reqBody != nil {
+		data, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controlURL+path, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	if dst != nil {
+		return json.NewDecoder(resp.Body).Decode(dst)
+	}
+	return nil
 }
 
 func (s *RemoteSource) streamLoop(ctx context.Context, sender fgui.Sender) {

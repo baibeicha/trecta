@@ -200,3 +200,113 @@ func TestRoutesScreenChainGraphRenderAndSave(t *testing.T) {
 		t.Fatalf("expected error state after failed save, got err=%q note=%q", s.loadErr, s.statusNote)
 	}
 }
+
+func TestSettingsScreenToggleCycleAndResize(t *testing.T) {
+	if TabSettings != "settings" {
+		t.Fatalf("TabSettings = %q, want settings", TabSettings)
+	}
+
+	var applied []daemon.SettingsSnapshot
+	var saves, caInstalls, reloads int
+
+	s := newSettingsScreen(
+		nil,
+		func(next daemon.SettingsSnapshot) error {
+			applied = append(applied, next)
+			return nil
+		},
+		func() (string, error) {
+			saves++
+			return "trecta.routes.json", nil
+		},
+		func() (string, error) {
+			caInstalls++
+			return "trecta-ca.crt", nil
+		},
+		func() error {
+			reloads++
+			return nil
+		},
+	)
+
+	_, _ = s.Update(settingsMsg{settings: daemon.SettingsSnapshot{
+		DefaultOutbound: "direct",
+		VCR:             trectacore.VCRConfig{Mode: "off"},
+		Listeners:       []trectacore.ListenerConfig{{Name: "proxy", Type: "mixed", Listen: "127.0.0.1:8080"}},
+		DialTimeout:     5 * time.Second,
+		IdleTimeout:     60 * time.Second,
+		RingBufferSize:  1024,
+	}})
+
+	buf := buffer.NewBuffer(150, 32)
+	s.View(&tea.Frame{Buffer: buf})
+
+	var rendered strings.Builder
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 150; x++ {
+			c := buf.Cell(x, y)
+			if c != nil && c.Rune != 0 {
+				rendered.WriteRune(c.Rune)
+			} else {
+				rendered.WriteRune(' ')
+			}
+		}
+		rendered.WriteRune('\n')
+	}
+	text := rendered.String()
+	for _, want := range []string{"Settings & Operating Modes", "Inspector & Live Summary", "Windows System Proxy", "TUN Virtual Interface", "MITM TLS Inspection", "VCR Record / Replay Mode"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %q in rendered settings screen, got:\n%s", want, text)
+		}
+	}
+
+	// Row 0 is SysProxy -> Space toggles SysProxy.Enabled to true.
+	_, cmd := s.Update(tea.KeyMsg{Key: input.Key{Type: input.KeySpace}})
+	if cmd != nil {
+		msg := cmd()
+		_, _ = s.Update(msg)
+	}
+	if len(applied) != 1 || !applied[0].SysProxy.Enabled {
+		t.Fatalf("expected Space on row 0 to toggle SysProxy ON, got %+v", applied)
+	}
+
+	// Move down 3 rows to VCR Record / Replay Mode and cycle with Space ("off" -> "record").
+	for i := 0; i < 3; i++ {
+		_, _ = s.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	}
+	_, cmd = s.Update(tea.KeyMsg{Key: input.Key{Type: input.KeySpace}})
+	if cmd != nil {
+		msg := cmd()
+		_, _ = s.Update(msg)
+	}
+	if len(applied) != 2 || applied[1].VCR.Mode != "record" {
+		t.Fatalf("expected Space on VCR row to cycle mode to record, got %+v", applied)
+	}
+
+	// Trigger Save ('w'), Install CA ('i'), Reload ('r').
+	for _, r := range []rune{'w', 'i', 'r'} {
+		_, c := s.Update(runeKey(r))
+		if c != nil {
+			msg := c()
+			_, _ = s.Update(msg)
+		}
+	}
+	if saves != 1 || caInstalls != 1 || reloads != 1 {
+		t.Fatalf("unexpected action counts: saves=%d caInstalls=%d reloads=%d", saves, caInstalls, reloads)
+	}
+
+	// Split resize hotkeys ']', '[', '0'.
+	_, _ = s.Update(runeKey(']'))
+	if s.leftPct != defaultSettingsLeftPct+3 {
+		t.Fatalf("leftPct after ']' = %d, want %d", s.leftPct, defaultSettingsLeftPct+3)
+	}
+	_, _ = s.Update(runeKey('['))
+	_, _ = s.Update(runeKey('['))
+	if s.leftPct != defaultSettingsLeftPct-3 {
+		t.Fatalf("leftPct after 2x'[' = %d, want %d", s.leftPct, defaultSettingsLeftPct-3)
+	}
+	_, _ = s.Update(runeKey('0'))
+	if s.leftPct != defaultSettingsLeftPct {
+		t.Fatalf("leftPct after '0' = %d, want %d", s.leftPct, defaultSettingsLeftPct)
+	}
+}
