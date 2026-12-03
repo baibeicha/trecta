@@ -16,6 +16,7 @@ import (
 
 	"github.com/baibeicha/flecta/events"
 	fgui "github.com/baibeicha/flecta/goatui"
+	"github.com/baibeicha/flecta/web/health"
 	"github.com/baibeicha/goatui/pkg/tea"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
@@ -38,6 +39,7 @@ type DataSource interface {
 	UpdateRoutes(ctx context.Context, patch daemon.RoutesSnapshot) error
 	SaveRoutes(ctx context.Context) (string, error)
 	SetSysProxy(ctx context.Context, enable bool) (bool, error)
+	SetAutostart(ctx context.Context, enable bool) (daemon.SettingsSnapshot, error)
 	UpdateSettings(ctx context.Context, patch daemon.SettingsSnapshot) error
 	SaveSettings(ctx context.Context) (string, error)
 	InstallCA(ctx context.Context) (string, error)
@@ -50,9 +52,12 @@ type DataSource interface {
 	ExplainRoute(ctx context.Context, in router.Input) (trectacore.RouteExplanation, error)
 	SelectGroupMember(ctx context.Context, group, member string) error
 	BenchmarkGroup(ctx context.Context, group string) (trectacore.GroupBenchmarkResult, error)
+	ToggleRuleGroup(ctx context.Context, name string, enabled bool, outbound string) error
+	ActivateRuleProfile(ctx context.Context, profile string) error
 	CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error)
 	ListProcesses(ctx context.Context) ([]process.Info, error)
 	SaveDiagram(ctx context.Context, layout map[string]config.DiagramNodePos) error
+	SwitchConfig(ctx context.Context, path string) (daemon.SettingsSnapshot, error)
 }
 
 // DirectSource reads telemetry directly from an in-process *daemon.Daemon and
@@ -209,6 +214,13 @@ func (s *DirectSource) SetSysProxy(_ context.Context, enable bool) (bool, error)
 	return s.daemon.ToggleSysProxy(enable)
 }
 
+func (s *DirectSource) SetAutostart(_ context.Context, enable bool) (daemon.SettingsSnapshot, error) {
+	if s.daemon == nil {
+		return daemon.SettingsSnapshot{}, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ToggleAutostart(enable)
+}
+
 func (s *DirectSource) UpdateSettings(_ context.Context, patch daemon.SettingsSnapshot) error {
 	if s.daemon == nil {
 		return fmt.Errorf("no active daemon")
@@ -221,6 +233,13 @@ func (s *DirectSource) SaveSettings(_ context.Context) (string, error) {
 		return "", fmt.Errorf("no active daemon")
 	}
 	return s.daemon.SaveRoutesOverride()
+}
+
+func (s *DirectSource) SwitchConfig(_ context.Context, path string) (daemon.SettingsSnapshot, error) {
+	if s.daemon == nil {
+		return daemon.SettingsSnapshot{}, fmt.Errorf("no active daemon")
+	}
+	return s.daemon.SwitchConfig(path)
 }
 
 func (s *DirectSource) InstallCA(_ context.Context) (string, error) {
@@ -301,6 +320,20 @@ func (s *DirectSource) BenchmarkGroup(ctx context.Context, group string) (trecta
 	return s.daemon.BenchmarkGroup(ctx, group)
 }
 
+func (s *DirectSource) ToggleRuleGroup(_ context.Context, name string, enabled bool, outbound string) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ToggleRuleGroup(name, enabled, outbound)
+}
+
+func (s *DirectSource) ActivateRuleProfile(_ context.Context, profile string) error {
+	if s.daemon == nil {
+		return fmt.Errorf("no active daemon")
+	}
+	return s.daemon.ActivateRuleProfile(profile)
+}
+
 func (s *DirectSource) CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error) {
 	if s.daemon == nil {
 		return trectacore.LeakCheckResult{}, fmt.Errorf("no active daemon")
@@ -319,6 +352,15 @@ func (s *DirectSource) SaveDiagram(_ context.Context, layout map[string]config.D
 	return s.daemon.SetDiagramLayout(layout)
 }
 
+// RegisterHealthChecks attaches local backend, listener, SysProxy, and TUN checks
+// to the Inspector health registry.
+func (s *DirectSource) RegisterHealthChecks(r *health.Registry) {
+	if s == nil || s.daemon == nil || r == nil {
+		return
+	}
+	s.daemon.RegisterHealthChecks(r)
+}
+
 // RemoteSource connects to a running trecta Control API over HTTP + SSE.
 type RemoteSource struct {
 	controlURL string
@@ -334,6 +376,11 @@ type RemoteSource struct {
 	lastRoutesRaw   []byte
 	lastSettingsRaw []byte
 	lastProbeRaw    []byte
+
+	healthMu      sync.Mutex
+	lastHealthAt  time.Time
+	lastHealth    daemon.BackendHealthStatus
+	lastHealthErr error
 }
 
 // NewRemoteSource constructs a remote Control API DataSource.
@@ -523,6 +570,14 @@ func (s *RemoteSource) SetSysProxy(ctx context.Context, enable bool) (bool, erro
 	return out.Enabled, nil
 }
 
+func (s *RemoteSource) SetAutostart(ctx context.Context, enable bool) (daemon.SettingsSnapshot, error) {
+	var snap daemon.SettingsSnapshot
+	if err := s.postJSON(ctx, "/api/v1/autostart", map[string]bool{"enabled": enable}, &snap); err != nil {
+		return daemon.SettingsSnapshot{}, err
+	}
+	return snap, nil
+}
+
 func (s *RemoteSource) UpdateSettings(ctx context.Context, patch daemon.SettingsSnapshot) error {
 	return s.postJSON(ctx, "/api/v1/settings", patch, nil)
 }
@@ -625,6 +680,19 @@ func (s *RemoteSource) BenchmarkGroup(ctx context.Context, group string) (trecta
 	return out, err
 }
 
+func (s *RemoteSource) ToggleRuleGroup(ctx context.Context, name string, enabled bool, outbound string) error {
+	path := "/api/v1/rule-groups/" + url.PathEscape(name) + "/toggle"
+	body := map[string]any{
+		"enabled":  enabled,
+		"outbound": outbound,
+	}
+	return s.postJSON(ctx, path, body, nil)
+}
+
+func (s *RemoteSource) ActivateRuleProfile(ctx context.Context, profile string) error {
+	return s.postJSON(ctx, "/api/v1/rule-profiles/activate", map[string]string{"profile": profile}, nil)
+}
+
 func (s *RemoteSource) CheckLeaks(ctx context.Context) (trectacore.LeakCheckResult, error) {
 	var out trectacore.LeakCheckResult
 	err := s.postJSON(ctx, "/api/v1/probe/leak", map[string]string{}, &out)
@@ -639,6 +707,12 @@ func (s *RemoteSource) ListProcesses(ctx context.Context) ([]process.Info, error
 
 func (s *RemoteSource) SaveDiagram(ctx context.Context, layout map[string]config.DiagramNodePos) error {
 	return s.doJSON(ctx, http.MethodPut, "/api/v1/diagram", layout, nil)
+}
+
+func (s *RemoteSource) SwitchConfig(ctx context.Context, path string) (daemon.SettingsSnapshot, error) {
+	var out daemon.SettingsSnapshot
+	err := s.postJSON(ctx, "/api/v1/configs/switch", map[string]string{"path": path}, &out)
+	return out, err
 }
 
 func (s *RemoteSource) postJSON(ctx context.Context, path string, reqBody any, dst any) error {
@@ -753,6 +827,137 @@ func (s *RemoteSource) getJSON(ctx context.Context, path string, dst any) error 
 		return err
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+// BackendHealth queries the remote backend Control API (/api/v1/health with
+// graceful fallback to /api/v1/status) and coalesces repeated Inspector polls
+// within a 350ms window.
+func (s *RemoteSource) BackendHealth(ctx context.Context) (daemon.BackendHealthStatus, error) {
+	s.healthMu.Lock()
+	if !s.lastHealthAt.IsZero() && time.Since(s.lastHealthAt) < 350*time.Millisecond {
+		st, err := s.lastHealth, s.lastHealthErr
+		s.healthMu.Unlock()
+		return st, err
+	}
+	s.healthMu.Unlock()
+
+	reqCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+
+	var st daemon.BackendHealthStatus
+	err := s.getJSON(reqCtx, "/api/v1/health", &st)
+	if err != nil && strings.Contains(err.Error(), "HTTP 404") {
+		// Backward compatibility when connecting to an older backend binary.
+		var stats trectacore.StatsSnapshot
+		if serr := s.getJSON(reqCtx, "/api/v1/status", &stats); serr != nil {
+			err = serr
+		} else {
+			err = nil
+			st.Healthy = true
+			var routes daemon.RoutesSnapshot
+			if rerr := s.getJSON(reqCtx, "/api/v1/routes", &routes); rerr == nil {
+				st.Listeners = routes.Listeners
+				st.Mode = routes.Mode
+			}
+		}
+	}
+	if err != nil {
+		err = fmt.Errorf("backend unreachable at %s (%v) — start 'trecta serve'", s.controlURL, err)
+	}
+
+	s.healthMu.Lock()
+	s.lastHealthAt = time.Now()
+	s.lastHealth = st
+	s.lastHealthErr = err
+	s.healthMu.Unlock()
+	return st, err
+}
+
+// RegisterHealthChecks exposes remote backend liveness, listeners, SysProxy,
+// and TUN health inside `trecta tui`'s Inspector Health pane.
+func (s *RemoteSource) RegisterHealthChecks(r *health.Registry) {
+	if s == nil || r == nil {
+		return
+	}
+	findCheck := func(st daemon.BackendHealthStatus, name string) (daemon.HealthCheckItem, bool) {
+		for _, c := range st.Checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return daemon.HealthCheckItem{}, false
+	}
+
+	r.Add("trecta", func(ctx context.Context) error {
+		st, err := s.BackendHealth(ctx)
+		if err != nil {
+			return err
+		}
+		if item, ok := findCheck(st, "trecta"); ok && !item.OK {
+			if item.Detail != "" {
+				return fmt.Errorf("%s", item.Detail)
+			}
+			return fmt.Errorf("backend reports unhealthy")
+		}
+		return nil
+	})
+
+	r.Add("listeners", func(ctx context.Context) error {
+		st, err := s.BackendHealth(ctx)
+		if err != nil {
+			return fmt.Errorf("backend offline: %v", err)
+		}
+		if item, ok := findCheck(st, "listeners"); ok {
+			if !item.OK {
+				return fmt.Errorf("%s", emptyDash(item.Detail))
+			}
+			return nil
+		}
+		if len(st.Listeners) == 0 {
+			return fmt.Errorf("no active proxy listeners on backend")
+		}
+		return nil
+	})
+
+	r.Add("sysproxy", func(ctx context.Context) error {
+		st, err := s.BackendHealth(ctx)
+		if err != nil {
+			return fmt.Errorf("backend offline")
+		}
+		if item, ok := findCheck(st, "sysproxy"); ok {
+			if !item.OK {
+				return fmt.Errorf("%s", emptyDash(item.Detail))
+			}
+			return nil
+		}
+		if st.SysProxyEnabled && !st.SysProxyActive {
+			if st.SysProxyError != "" {
+				return fmt.Errorf("%s", st.SysProxyError)
+			}
+			return fmt.Errorf("sysproxy enabled but inactive")
+		}
+		return nil
+	})
+
+	r.Add("tun", func(ctx context.Context) error {
+		st, err := s.BackendHealth(ctx)
+		if err != nil {
+			return fmt.Errorf("backend offline")
+		}
+		if item, ok := findCheck(st, "tun"); ok {
+			if !item.OK {
+				return fmt.Errorf("%s", emptyDash(item.Detail))
+			}
+			return nil
+		}
+		if st.TUNEnabled && !st.TUNActive {
+			if st.TUNError != "" {
+				return fmt.Errorf("%s", st.TUNError)
+			}
+			return fmt.Errorf("tun enabled but inactive")
+		}
+		return nil
+	})
 }
 
 func statsSnapshotsEqual(a, b trectacore.StatsSnapshot) bool {

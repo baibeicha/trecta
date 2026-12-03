@@ -318,7 +318,7 @@ func TestDiagramViewRoutesScreenToolbarAndMetro(t *testing.T) {
 		X: rs.tableDiagramBtn.X + 1, Y: rs.tableDiagramBtn.Y,
 		Button: input.MouseLeft, Action: input.MousePress,
 	}})
-	if !rs.diagramMode {
+	if !rs.isDiagramMode() {
 		t.Fatalf("expected clicking [V] Diagram pill to switch to diagramMode")
 	}
 
@@ -380,7 +380,7 @@ func TestDiagramViewUserRoutesRepro(t *testing.T) {
 	}
 
 	rs := newRoutesScreen(nil, nil)
-	rs.diagramMode = true
+	rs.setViewMode(routesViewDiagram)
 	_, _ = rs.Update(routesMsg{routes: routes})
 	rs.diagram.selectedID = "group:my-pool"
 	buf := buffer.NewBuffer(118, 28)

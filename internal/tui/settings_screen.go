@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,27 +37,29 @@ type settingRow struct {
 type settingsScreen struct {
 	window.BaseScreen
 
-	onRefresh   func()
-	onApply     func(daemon.SettingsSnapshot) error
-	onSave      func() (string, error)
-	onInstallCA func() (string, error)
-	onReload    func() error
-	onSubUpdate func() error
-	onSaveSubs  func([]trectacore.SubscriptionConfig) error
-	onProbe     func()
-	onSetMode   func(string) error
+	onRefresh      func()
+	onApply        func(daemon.SettingsSnapshot) error
+	onSave         func() (string, error)
+	onInstallCA    func() (string, error)
+	onReload       func() error
+	onSubUpdate    func() error
+	onSaveSubs     func([]trectacore.SubscriptionConfig) error
+	onProbe        func()
+	onSetMode      func(string) error
+	onSetAutostart func(bool) (daemon.SettingsSnapshot, error)
+	onSwitchConfig func(path string) (daemon.SettingsSnapshot, error)
 
 	snapshot   daemon.SettingsSnapshot
 	hasSnap    bool
 	errText    string
 	statusNote string
 
-	rows      []settingRow
-	table     *resizableTable
-	leftPct   int
-	panes     paneLayout
-	lastArea  buffer.Rect
-	dblClick  doubleClickTracker
+	rows     []settingRow
+	table    *resizableTable
+	leftPct  int
+	panes    paneLayout
+	lastArea buffer.Rect
+	dblClick doubleClickTracker
 }
 
 func newSettingsScreen(
@@ -153,12 +157,12 @@ func buildSettingRows() []settingRow {
 		{
 			id:       "mode_sysproxy",
 			category: "MODE",
-			name:     "Windows System Proxy",
+			name:     sysProxySettingTitle(),
 			value: func(s daemon.SettingsSnapshot) string {
 				return onOffLabel(s.SysProxy.Enabled)
 			},
 			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.SysProxy.Enabled }),
-			description: "Toggles WinINET system proxy in HKCU and broadcasts InternetSetOptionW immediately (no Admin required). Restored automatically on trecta shutdown.",
+			description: sysProxySettingDescription(),
 			onToggle: func(s *settingsScreen) tea.Cmd {
 				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
 					snap.SysProxy.Enabled = !snap.SysProxy.Enabled
@@ -173,12 +177,12 @@ func buildSettingRows() []settingRow {
 		{
 			id:       "mode_tun",
 			category: "MODE",
-			name:     "TUN Virtual Interface (Wintun)",
+			name:     tunSettingTitle(),
 			value: func(s daemon.SettingsSnapshot) string {
 				return onOffLabel(s.TUN.Enabled)
 			},
 			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.TUN.Enabled }),
-			description: "Starts or stops the zero-CGO Wintun + gVisor + Fake-IP (198.18.0.0/15) adapter live. Requires Administrator privileges on Windows.",
+			description: tunSettingDescription(),
 			onToggle: func(s *settingsScreen) tea.Cmd {
 				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
 					snap.TUN.Enabled = !snap.TUN.Enabled
@@ -253,6 +257,22 @@ func buildSettingRows() []settingRow {
 				return s.mutateAndApply(func(snap *daemon.SettingsSnapshot) {
 					snap.ChaosDisabled = !snap.ChaosDisabled
 				})
+			},
+		},
+		{
+			id:       "mode_autostart",
+			category: "MODE",
+			name:     "Autostart trecta serve on Login",
+			value: func(s daemon.SettingsSnapshot) string {
+				return checkboxLabel(s.AutostartEnabled, s.AutostartBackend)
+			},
+			badgeColor:  boolBadgeColor(func(s daemon.SettingsSnapshot) bool { return s.AutostartEnabled }),
+			description: autostartSettingDescription(),
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.toggleAutostart()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return s.toggleAutostart()
 			},
 		},
 		{
@@ -544,6 +564,34 @@ func buildSettingRows() []settingRow {
 			},
 		},
 		{
+			id:       "act_switch_config",
+			category: "ACTION",
+			name:     "Active Config File",
+			value: func(s daemon.SettingsSnapshot) string {
+				name := "default"
+				if strings.TrimSpace(s.ConfigPath) != "" {
+					name = filepath.Base(s.ConfigPath)
+				}
+				if len(s.AvailableConfigs) > 1 {
+					return fmt.Sprintf("%s (%d)", name, len(s.AvailableConfigs))
+				}
+				return name
+			},
+			badgeColor: func(s daemon.SettingsSnapshot) (cell.Color, bool) {
+				if strings.TrimSpace(s.ConfigPath) != "" {
+					return cell.ColorHex("#00FFAA"), true
+				}
+				return cell.ColorHex("#00D2FF"), true
+			},
+			description: "Switches active trecta YAML/JSON config live (Space: cycle next, Enter: pick or enter path).",
+			onToggle: func(s *settingsScreen) tea.Cmd {
+				return s.cycleConfig()
+			},
+			onActivate: func(s *settingsScreen) tea.Cmd {
+				return window.ShowModal(s.openSwitchConfigModal())
+			},
+		},
+		{
 			id:       "act_reload",
 			category: "ACTION",
 			name:     "Reload Config & .env From Disk",
@@ -569,6 +617,24 @@ func onOffLabel(b bool) string {
 		return "ON"
 	}
 	return "OFF"
+}
+
+func checkboxLabel(b bool, detail string) string {
+	mark := "[ ] OFF"
+	if b {
+		mark = "[x] ON"
+	}
+	if strings.TrimSpace(detail) != "" {
+		return mark + " (" + detail + ")"
+	}
+	return mark
+}
+
+func autostartSettingDescription() string {
+	if runtime.GOOS == "linux" {
+		return "Registers headless `trecta serve` on Linux login via `systemctl --user enable trecta.service` (or `~/.config/autostart/trecta-serve.desktop`)."
+	}
+	return "Registers headless `trecta serve --hidden` in Windows HKCU Run (`Software\\Microsoft\\Windows\\CurrentVersion\\Run`) on user login (no Admin required)."
 }
 
 func boolBadgeColor(fn func(daemon.SettingsSnapshot) bool) func(daemon.SettingsSnapshot) (cell.Color, bool) {
@@ -762,6 +828,134 @@ func (s *settingsScreen) openEngineTuningModal() window.Modal {
 
 func (s *settingsScreen) SetModeHandler(fn func(string) error) {
 	s.onSetMode = fn
+}
+
+func (s *settingsScreen) SetAutostartHandler(fn func(bool) (daemon.SettingsSnapshot, error)) {
+	s.onSetAutostart = fn
+}
+
+func (s *settingsScreen) SetSwitchConfigHandler(fn func(string) (daemon.SettingsSnapshot, error)) {
+	s.onSwitchConfig = fn
+}
+
+func (s *settingsScreen) switchConfig(targetPath string) error {
+	target := strings.TrimSpace(targetPath)
+	if target == "" {
+		return fmt.Errorf("config path is required")
+	}
+	if s.onSwitchConfig == nil {
+		return fmt.Errorf("config switch handler not configured")
+	}
+	updated, err := s.onSwitchConfig(target)
+	if err != nil {
+		s.errText = err.Error()
+		s.statusNote = ""
+		return err
+	}
+	s.snapshot = updated
+	s.hasSnap = true
+	s.errText = ""
+	label := filepath.Base(updated.ConfigPath)
+	if label == "" || label == "." {
+		label = target
+	}
+	s.statusNote = "Switched config -> " + label
+	return nil
+}
+
+func (s *settingsScreen) cycleConfig() tea.Cmd {
+	configs := s.snapshot.AvailableConfigs
+	if len(configs) < 2 {
+		return window.ShowModal(s.openSwitchConfigModal())
+	}
+	activeIdx := -1
+	for i, cfg := range configs {
+		if cfg.Active || (s.snapshot.ConfigPath != "" && strings.EqualFold(cfg.Path, s.snapshot.ConfigPath)) {
+			activeIdx = i
+			break
+		}
+	}
+	nextIdx := 0
+	if activeIdx >= 0 {
+		nextIdx = (activeIdx + 1) % len(configs)
+	}
+	_ = s.switchConfig(configs[nextIdx].Path)
+	return nil
+}
+
+func (s *settingsScreen) openSwitchConfigModal() window.Modal {
+	options := make([]string, 0, len(s.snapshot.AvailableConfigs))
+	cur := ""
+	for _, cfg := range s.snapshot.AvailableConfigs {
+		options = append(options, cfg.Path)
+		if cfg.Active || (cur == "" && s.snapshot.ConfigPath != "" && strings.EqualFold(cfg.Path, s.snapshot.ConfigPath)) {
+			cur = cfg.Path
+		}
+	}
+	if cur == "" && len(options) > 0 {
+		cur = options[0]
+	}
+
+	var fields []formField
+	if len(options) > 0 {
+		fields = append(fields, formField{
+			key:     "config",
+			label:   "Discovered",
+			kind:    fieldSelect,
+			value:   cur,
+			options: options,
+			hint:    "Space/Left/Right to choose",
+		})
+		fields = append(fields, formField{
+			key:   "custom",
+			label: "Custom Path",
+			kind:  fieldText,
+			value: "",
+			hint:  "Optional path override (.yaml/.yml/.json)",
+		})
+	} else {
+		fields = append(fields, formField{
+			key:   "custom",
+			label: "Config Path",
+			kind:  fieldText,
+			value: s.snapshot.ConfigPath,
+			hint:  "Path to trecta .yaml/.yml/.json",
+		})
+	}
+
+	return newFormModal(" Switch Active Config ", fields, func(vals map[string]formField) error {
+		target := strings.TrimSpace(vals["custom"].value)
+		if target == "" {
+			target = strings.TrimSpace(vals["config"].value)
+		}
+		return s.switchConfig(target)
+	})
+}
+
+func (s *settingsScreen) toggleAutostart() tea.Cmd {
+	nextVal := !s.snapshot.AutostartEnabled
+	if s.onSetAutostart != nil {
+		snap, err := s.onSetAutostart(nextVal)
+		if err != nil {
+			s.errText = err.Error()
+			s.statusNote = ""
+			return nil
+		}
+		s.snapshot = snap
+		s.hasSnap = true
+		s.errText = ""
+		if snap.AutostartEnabled {
+			s.statusNote = "Autostart enabled (" + emptyFallback(snap.AutostartBackend, "os") + ")"
+		} else {
+			s.statusNote = "Autostart disabled"
+		}
+		return nil
+	}
+	// Standalone UI fallback (when no backend handler is wired, e.g. unit test).
+	next := s.cloneSnap()
+	next.AutostartEnabled = nextVal
+	_ = s.applySnapshot(next)
+	return nil
 }
 
 func (s *settingsScreen) cycleRoutingMode() tea.Cmd {
@@ -1257,11 +1451,31 @@ func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
 	if s.hasSnap {
 		add("ACTIVE MODES", cell.ColorHex("#00D2FF"), true)
 		add(fmt.Sprintf("  SysProxy: %-4s | TUN:  %s", onOffLabel(s.snapshot.SysProxy.Enabled), onOffLabel(s.snapshot.TUN.Enabled)), cell.ColorHex("#00FF88"), false)
+		if s.snapshot.SysProxyError != "" {
+			add("  SysProxy Err: "+s.snapshot.SysProxyError, cell.ColorHex("#FF5555"), false)
+		}
+		if s.snapshot.TUNError != "" {
+			add("  TUN Err:      "+s.snapshot.TUNError, cell.ColorHex("#FF5555"), false)
+		}
 		add(fmt.Sprintf("  MITM:     %-4s | VCR:  %s", onOffLabel(s.snapshot.MITM.Enabled), emptyOrOff(s.snapshot.VCR.Mode)), cell.ColorHex("#00D2FF"), false)
 		add(fmt.Sprintf("  Chaos:    %-4s | Def:  %s", onOffLabel(!s.snapshot.ChaosDisabled), emptyDash(s.snapshot.DefaultOutbound)), cell.ColorHex("#FFB86C"), false)
+		autoCol := cell.ColorHex("#7A7A9A")
+		if s.snapshot.AutostartEnabled {
+			autoCol = cell.ColorHex("#00FF88")
+		}
+		add("  Autostart:"+checkboxLabel(s.snapshot.AutostartEnabled, s.snapshot.AutostartBackend), autoCol, false)
+		if s.snapshot.AutostartTarget != "" && s.snapshot.AutostartEnabled {
+			add("    Entry: "+s.snapshot.AutostartTarget, cell.ColorHex("#D0D0E0"), false)
+		}
+		if s.snapshot.AutostartError != "" {
+			add("  Autostart Err: "+s.snapshot.AutostartError, cell.ColorHex("#FF5555"), false)
+		}
 		add("", cell.DefaultColor(), false)
 		add("FILES & RUNTIME", cell.ColorHex("#00D2FF"), true)
 		add("  Config:   "+emptyDash(s.snapshot.ConfigPath), cell.ColorHex("#D0D0E0"), false)
+		if len(s.snapshot.AvailableConfigs) > 1 {
+			add(fmt.Sprintf("  Available Configs: %d", len(s.snapshot.AvailableConfigs)), cell.ColorHex("#D0D0E0"), false)
+		}
 		add("  Override: "+emptyDash(s.snapshot.OverridePath), cell.ColorHex("#D0D0E0"), false)
 		add("  Env File: "+emptyDash(s.snapshot.EnvPath), cell.ColorHex("#D0D0E0"), false)
 		add("  Listen:   "+formatListenerSummary(s.snapshot.Listeners), cell.ColorHex("#D0D0E0"), false)
@@ -1296,6 +1510,19 @@ func (s *settingsScreen) renderInspector(buf *buffer.Buffer, r buffer.Rect) {
 			add("  Value: "+item.value(s.snapshot), cell.ColorHex("#00FFAA"), false)
 		}
 		add("  "+item.description, cell.ColorHex("#D0D0E0"), false)
+		if s.hasSnap && item.id == "act_switch_config" {
+			add("  Active Path: "+emptyDash(s.snapshot.ConfigPath), cell.ColorHex("#D0D0E0"), false)
+			if len(s.snapshot.AvailableConfigs) > 0 {
+				add("  Discovered:", cell.ColorHex("#00D2FF"), false)
+				for _, cfg := range s.snapshot.AvailableConfigs {
+					mark := "  "
+					if cfg.Active || (s.snapshot.ConfigPath != "" && strings.EqualFold(cfg.Path, s.snapshot.ConfigPath)) {
+						mark = "* "
+					}
+					add("  "+mark+cfg.Name+" -> "+cfg.Path, cell.ColorHex("#D0D0E0"), false)
+				}
+			}
+		}
 	}
 
 	if s.errText != "" {
@@ -1393,4 +1620,32 @@ func emptyFallback(s, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+func sysProxySettingTitle() string {
+	if runtime.GOOS == "linux" {
+		return "Linux System Proxy (GNOME/KDE)"
+	}
+	return "Windows System Proxy"
+}
+
+func sysProxySettingDescription() string {
+	if runtime.GOOS == "linux" {
+		return "Toggles desktop system proxy via GNOME gsettings or KDE kioslaverc + writes ~/.config/trecta/proxy.env (no root required). Restored automatically on trecta shutdown."
+	}
+	return "Toggles WinINET system proxy in HKCU and broadcasts InternetSetOptionW immediately (no Admin required). Restored automatically on trecta shutdown."
+}
+
+func tunSettingTitle() string {
+	if runtime.GOOS == "linux" {
+		return "TUN Virtual Interface (Linux Netlink)"
+	}
+	return "TUN Virtual Interface (Wintun)"
+}
+
+func tunSettingDescription() string {
+	if runtime.GOOS == "linux" {
+		return "Starts or stops zero-CGO /dev/net/tun + Netlink + gVisor + Fake-IP (198.18.0.0/15) adapter live. Run `trecta tun install` once for rootless/sudo TUN setup."
+	}
+	return "Starts or stops the zero-CGO Wintun + gVisor + Fake-IP (198.18.0.0/15) adapter live. Requires Administrator privileges on Windows."
 }

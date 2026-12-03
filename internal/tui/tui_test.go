@@ -141,7 +141,8 @@ func TestDirectDashboardTabsTrafficAndOmnibar(t *testing.T) {
 	// Select "Switch to Routes & Pools" (second item) and press Enter.
 	mock.SendKey(input.KeyDown, 0, 0)
 	mock.SendKey(input.KeyEnter, 0, 0)
-	w.waitText(t, errCh, "DenyPrivateNetworks: enabled")
+	w.waitText(t, errCh, "SSRF:DenyPriv=ON")
+	mock.SendKey(input.KeyRune, '2', 0)
 	w.waitText(t, errCh, ".example.com")
 
 	// Quit cleanly with Ctrl+Q.
@@ -370,30 +371,29 @@ func TestRoutesScreenResizeAndDetailModal(t *testing.T) {
 	w.waitText(t, errCh, "Switch to Routes & Pools")
 	mock.SendKey(input.KeyDown, 0, 0)
 	mock.SendKey(input.KeyEnter, 0, 0)
+	w.waitText(t, errCh, "Proxy Groups")
+
+	// Switch to [2] Rules by clicking [2] Rules pill (X=18, Y=2) and open Routing Rule Details modal with Enter.
+	mock.SendMouse(18, 2, input.MouseLeft, input.MousePress, 0)
 	w.waitText(t, errCh, ".example.org")
-
-	// Resize Routes & Outbounds height and column width via keyboard.
-	mock.SendKey(input.KeyRune, '}', 0)
-	mock.SendKey(input.KeyRune, '>', 0)
-	mock.SendKey(input.KeyRune, '0', 0)
-
-	// Open Routing Rule Details modal with Enter.
 	mock.SendKey(input.KeyEnter, 0, 0)
 	w.waitText(t, errCh, "Rule #:")
 	w.waitText(t, errCh, ".example.org")
 	mock.SendKey(input.KeyEsc, 0, 0)
 	w.waitAbsent(t, errCh, "Rule #:")
 
-	// Switch to Outbounds pane with 'o' and open Outbound Details modal.
-	mock.SendKey(input.KeyRune, 'o', 0)
+	// Switch to [1] Proxies by clicking [1] Proxies pill (X=4, Y=2) and open Outbound Details modal.
+	mock.SendMouse(4, 2, input.MouseLeft, input.MousePress, 0)
+	w.waitText(t, errCh, "Proxy Groups")
 	mock.SendKey(input.KeyEnter, 0, 0)
 	w.waitText(t, errCh, "Name:")
 	w.waitText(t, errCh, "direct (default)")
 	mock.SendKey(input.KeyEsc, 0, 0)
 	w.waitAbsent(t, errCh, "Name:")
 
-	// Switch back to Routing Rules ('o'), press 'e' to edit, switch outbound to "block" and apply.
-	mock.SendKey(input.KeyRune, 'o', 0)
+	// Switch back to [2] Rules (X=18, Y=2), press 'e' to edit, switch outbound to "block" and apply.
+	mock.SendMouse(18, 2, input.MouseLeft, input.MousePress, 0)
+	w.waitText(t, errCh, ".example.org")
 	mock.SendKey(input.KeyRune, 'e', 0)
 	w.waitText(t, errCh, "Edit Routing Rule")
 	mock.SendKey(input.KeyRight, 0, 0) // direct -> block

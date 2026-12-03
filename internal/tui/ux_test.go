@@ -181,11 +181,11 @@ func TestRoutesScreenChainGraphRenderAndSave(t *testing.T) {
 		rendered.WriteRune('\n')
 	}
 	text := rendered.String()
-	if !strings.Contains(text, "chain: [hop1 -> hop2]") {
-		t.Fatalf("expected rendered chain summary in Outbounds table, got:\n%s", text)
+	if !strings.Contains(text, "corp-chain") || !strings.Contains(text, "CHAIN") {
+		t.Fatalf("expected rendered chain outbound card in Proxies view, got:\n%s", text)
 	}
-	if !strings.Contains(text, "graph: edge1 (1 nodes)") {
-		t.Fatalf("expected rendered graph summary in Outbounds table, got:\n%s", text)
+	if !strings.Contains(text, "dag-edge") || !strings.Contains(text, "GRAPH") {
+		t.Fatalf("expected rendered graph outbound card in Proxies view, got:\n%s", text)
 	}
 
 	_, _ = s.Update(runeKey('w'))
@@ -373,27 +373,16 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 		t.Fatalf("expected MouseMotion(MouseNone) to release drag cleanly without moving width (dragging=%v width=%d)", ts.table.IsDraggingCol(), ts.table.cols[0].Width)
 	}
 
-	// 2. Routes screen border titles + Space toggle on SSRF panel.
-	var updates int
-	var toggledDeny bool
-	rs := newRoutesScreen(nil, func(patch daemon.RoutesSnapshot) error {
-		updates++
-		toggledDeny = patch.SSRF.DenyPrivateNetworks
-		return nil
-	})
+	// 2. Routes screen 3-mode header + Proxy Groups + SSRF status.
+	rs := newRoutesScreen(nil, nil)
 	_, _ = rs.Update(routesMsg{routes: daemon.RoutesSnapshot{DefaultOutbound: "direct"}})
 	rbuf := buffer.NewBuffer(140, 32)
 	rs.View(&tea.Frame{Buffer: rbuf})
 	rText := renderRectText(rbuf, 140, 32)
-	for _, want := range []string{"SSRF & Policy", "Outbounds & Pools", "Routing Rules"} {
+	for _, want := range []string{"[1] Proxies", "[2] Rules", "[3] Diagram", "Proxy Groups", "SSRF:DenyPriv=OFF"} {
 		if !strings.Contains(rText, want) {
-			t.Fatalf("expected border title %q on Routes screen, got:\n%s", want, rText)
+			t.Fatalf("expected %q on Routes screen, got:\n%s", want, rText)
 		}
-	}
-	rs.focusedPanel = 0
-	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeySpace}})
-	if updates != 1 || !toggledDeny {
-		t.Fatalf("expected Space on SSRF panel to toggle DenyPrivateNetworks, got updates=%d val=%v", updates, toggledDeny)
 	}
 
 	// 3. formModal Ctrl+U clears text and clicking fieldSelect cycles option.
@@ -546,8 +535,8 @@ func TestBorderTitlesMouseDragAndModalUX(t *testing.T) {
 	rbuf2 := buffer.NewBuffer(140, 32)
 	rs.View(&tea.Frame{Buffer: rbuf2})
 	rOut2 := renderRectText(rbuf2, 140, 32)
-	if !strings.Contains(rOut2, "Ping") || !strings.Contains(rOut2, "27ms") {
-		t.Fatalf("expected Ping column and 27ms latency in Routes screen, got:\n%s", rOut2)
+	if !strings.Contains(rOut2, "27ms") {
+		t.Fatalf("expected 27ms latency badge in Routes Proxies view, got:\n%s", rOut2)
 	}
 	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'b'}})
 	if !benchTriggered {

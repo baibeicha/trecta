@@ -24,6 +24,10 @@ import (
 const (
 	defaultSSRFHeight   = 5
 	defaultOutboundsPct = 42
+
+	routesViewProxies = 0
+	routesViewRules   = 1
+	routesViewDiagram = 2
 )
 
 type diagToolbarBtn struct {
@@ -34,16 +38,18 @@ type diagToolbarBtn struct {
 type routesScreen struct {
 	window.BaseScreen
 
-	onRefresh        func()
-	onUpdate         func(daemon.RoutesSnapshot) error
-	onSave           func() (string, error)
-	onBenchmark      func()
-	onSetMode        func(string) error
-	onExplainRoute   func(router.Input) (trectacore.RouteExplanation, error)
-	onSelectMember   func(group, member string) error
-	onBenchmarkGroup func(group string) (trectacore.GroupBenchmarkResult, error)
-	onSaveDiagram    func(map[string]config.DiagramNodePos) error
-	appPickerFn      func(selected []string, onPick func([]string)) window.Modal
+	onRefresh             func()
+	onUpdate              func(daemon.RoutesSnapshot) error
+	onSave                func() (string, error)
+	onBenchmark           func()
+	onSetMode             func(string) error
+	onExplainRoute        func(router.Input) (trectacore.RouteExplanation, error)
+	onSelectMember        func(group, member string) error
+	onBenchmarkGroup      func(group string) (trectacore.GroupBenchmarkResult, error)
+	onSaveDiagram         func(map[string]config.DiagramNodePos) error
+	onToggleRuleGroup     func(name string, enabled bool, outbound string) error
+	onActivateRuleProfile func(profile string) error
+	appPickerFn           func(selected []string, onPick func([]string)) window.Modal
 
 	snapshot     daemon.RoutesSnapshot
 	stats        trectacore.StatsSnapshot
@@ -53,13 +59,17 @@ type routesScreen struct {
 	outboundsTbl *resizableTable
 	routesTbl    *resizableTable
 
-	diagramMode     bool
+	viewMode           int
+	prevNonDiagramView int
+	proxies            proxiesViewState
+	rules              rulesViewState
+
 	diagram         *diagramView
 	lastDiagramArea buffer.Rect
 	diagButtons     []diagToolbarBtn
 	pendingModal    window.Modal
 
-	focusedPanel int // 0: SSRF, 1: Outbounds, 2: Routes
+	focusedPanel int // 0: SSRF, 1: Outbounds, 2: Routes (legacy compat)
 	ssrfHeight   int
 	outboundsPct int
 	panes        paneLayout
@@ -69,9 +79,15 @@ type routesScreen struct {
 	lastRtArea      buffer.Rect
 	tableModeBtn    buffer.Rect
 	tableDiagramBtn buffer.Rect
+	hdrProxiesBtn   buffer.Rect
+	hdrRulesBtn     buffer.Rect
+	hdrDiagramBtn   buffer.Rect
+	hdrProfileBtn   buffer.Rect
+	hdrSaveBtn      buffer.Rect
+	hdrSSRFBtn      buffer.Rect
 	ssrfDblClick    doubleClickTracker
-	obDblClick   doubleClickTracker
-	rtDblClick   doubleClickTracker
+	obDblClick      doubleClickTracker
+	rtDblClick      doubleClickTracker
 }
 
 func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) error) *routesScreen {
@@ -82,6 +98,9 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 	s := &routesScreen{
 		onRefresh:    onRefresh,
 		onUpdate:     upd,
+		viewMode:     routesViewProxies,
+		proxies:      newProxiesViewState(),
+		rules:        newRulesViewState(),
 		focusedPanel: 2,
 		ssrfHeight:   defaultSSRFHeight,
 		outboundsPct: defaultOutboundsPct,
@@ -347,6 +366,41 @@ func (s *routesScreen) SetPhase3Handlers(
 	s.appPickerFn = appPickerFn
 }
 
+func (s *routesScreen) SetRuleGroupHandlers(
+	onToggleRuleGroup func(name string, enabled bool, outbound string) error,
+	onActivateRuleProfile func(profile string) error,
+) {
+	s.onToggleRuleGroup = onToggleRuleGroup
+	s.onActivateRuleProfile = onActivateRuleProfile
+}
+
+func (s *routesScreen) setViewMode(mode int) {
+	if mode != routesViewDiagram {
+		s.prevNonDiagramView = mode
+	}
+	s.viewMode = mode
+	s.proxies.filterActive = false
+	if mode == routesViewDiagram {
+		s.syncDiagram()
+	}
+}
+
+func (s *routesScreen) toggleDiagramMode() {
+	if s.viewMode == routesViewDiagram {
+		target := s.prevNonDiagramView
+		if target == routesViewDiagram {
+			target = routesViewProxies
+		}
+		s.setViewMode(target)
+		return
+	}
+	s.setViewMode(routesViewDiagram)
+}
+
+func (s *routesScreen) isDiagramMode() bool {
+	return s.viewMode == routesViewDiagram
+}
+
 func (s *routesScreen) syncDiagram() {
 	if s.diagram != nil {
 		s.diagram.SetData(s.snapshot, s.stats, s.latencies, s.snapshot.Diagram)
@@ -519,6 +573,8 @@ func (s *routesScreen) pingBadge(name string) (string, cell.Color) {
 func (s *routesScreen) resetLayout() {
 	s.ssrfHeight = defaultSSRFHeight
 	s.outboundsPct = defaultOutboundsPct
+	s.proxies.leftPct = defaultProxiesLeftPct
+	s.rules.leftPct = defaultRulesLeftPct
 	s.outboundsTbl.ResetCols()
 	s.routesTbl.ResetCols()
 }
@@ -650,6 +706,27 @@ func cloneSnapshot(snap daemon.RoutesSnapshot) daemon.RoutesSnapshot {
 	cp.SSRF.AllowCIDRs = append([]string(nil), snap.SSRF.AllowCIDRs...)
 	cp.SSRF.DenyCIDRs = append([]string(nil), snap.SSRF.DenyCIDRs...)
 	cp.Routes = append([]trectacore.RouteConfig(nil), snap.Routes...)
+	if len(snap.RouteGroups) > 0 {
+		cp.RouteGroups = make([]trectacore.RouteGroupConfig, len(snap.RouteGroups))
+		for i, g := range snap.RouteGroups {
+			g.Routes = append([]trectacore.RouteConfig(nil), g.Routes...)
+			cp.RouteGroups[i] = g
+		}
+	}
+	if len(snap.RuleProfiles) > 0 {
+		cp.RuleProfiles = make([]trectacore.RuleProfileConfig, len(snap.RuleProfiles))
+		for i, p := range snap.RuleProfiles {
+			p.EnabledGroups = append([]string(nil), p.EnabledGroups...)
+			if len(p.GroupOutbounds) > 0 {
+				m := make(map[string]string, len(p.GroupOutbounds))
+				for k, v := range p.GroupOutbounds {
+					m[k] = v
+				}
+				p.GroupOutbounds = m
+			}
+			cp.RuleProfiles[i] = p
+		}
+	}
 	cp.Outbounds = append([]trectacore.OutboundConfig(nil), snap.Outbounds...)
 	cp.Subjects = append([]trectacore.SubjectConfig(nil), snap.Subjects...)
 	return cp
@@ -806,15 +883,19 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		return s, nil
 	}
 
-	if s.diagramMode && s.diagram != nil {
+	if s.viewMode == routesViewDiagram && s.diagram != nil {
 		if mMsg, ok := msg.(tea.MouseMsg); ok && mMsg.Action == input.MousePress && mMsg.Button == input.MouseLeft {
 			for _, btn := range s.diagButtons {
 				if btn.rect.Contains(mMsg.X, mMsg.Y) {
 					switch btn.id {
 					case "mode":
 						s.cycleMode()
+					case "proxies":
+						s.setViewMode(routesViewProxies)
+					case "rules":
+						s.setViewMode(routesViewRules)
 					case "view":
-						s.diagramMode = false
+						s.toggleDiagramMode()
 					case "add_rule":
 						if m := s.openAddRuleModal(); m != nil {
 							return s, window.ShowModal(m)
@@ -844,8 +925,14 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		}
 		if k, ok := msg.(tea.KeyMsg); ok && !k.Key.IsRelease() && k.Key.Type == input.KeyRune {
 			switch k.Key.Rune {
-			case 'v', 'V':
-				s.diagramMode = false
+			case '1':
+				s.setViewMode(routesViewProxies)
+				return s, nil
+			case '2':
+				s.setViewMode(routesViewRules)
+				return s, nil
+			case '3', 'v', 'V':
+				s.toggleDiagramMode()
 				return s, nil
 			case 'm', 'M':
 				s.cycleMode()
@@ -863,21 +950,8 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 					return s, window.ShowModal(m)
 				}
 			case 'w', 'W':
-				if s.onSave != nil {
-					path, err := s.onSave()
-					if err != nil {
-						s.loadErr = err.Error()
-						s.statusNote = ""
-					} else {
-						s.loadErr = ""
-						if path != "" {
-							s.statusNote = "Saved: " + path
-						} else {
-							s.statusNote = "Saved routes override"
-						}
-					}
-					return s, nil
-				}
+				s.saveRoutesOverride()
+				return s, nil
 			}
 		}
 		s.diagram.Update(msg, s.lastDiagramArea)
@@ -889,220 +963,96 @@ func (s *routesScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 		return s, nil
 	}
 
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		if msg.Key.IsRelease() {
+	// Global header clicks & hotkeys for Proxies / Rules modes (when not typing in filter).
+	if mMsg, ok := msg.(tea.MouseMsg); ok && mMsg.Action == input.MousePress && mMsg.Button == input.MouseLeft {
+		if !s.hdrProxiesBtn.IsEmpty() && s.hdrProxiesBtn.Contains(mMsg.X, mMsg.Y) {
+			s.setViewMode(routesViewProxies)
 			return s, nil
 		}
-		tbl := s.activeTable()
-		switch msg.Key.Type {
-		case input.KeyEnter:
-			if cmd := s.openSelectedDetail(); cmd != nil {
-				return s, cmd
-			}
-		case input.KeyDelete:
-			s.deleteFocused()
-		case input.KeySpace:
-			if s.focusedPanel == 0 {
-				s.toggleSSRFPrivate()
-			} else {
-				s.setDefaultSelectedOutbound()
-			}
-		case input.KeyUp:
-			if msg.Key.HasShift() && s.focusedPanel == 2 {
-				s.moveFocusedRoute(-1)
-			} else {
-				tbl.ScrollUp(1)
-			}
-		case input.KeyDown:
-			if msg.Key.HasShift() && s.focusedPanel == 2 {
-				s.moveFocusedRoute(1)
-			} else {
-				tbl.ScrollDown(1)
-			}
-		case input.KeyPgUp:
-			tbl.ScrollUp(10)
-		case input.KeyPgDown:
-			tbl.ScrollDown(10)
-		case input.KeyRune:
-			switch msg.Key.Rune {
-			case 'v', 'V':
-				s.diagramMode = !s.diagramMode
-				s.syncDiagram()
-			case 'm', 'M':
-				s.cycleMode()
-			case 'g', 'G':
-				if m := s.openAddGroupModal(); m != nil {
-					return s, window.ShowModal(m)
-				}
-			case 'E':
-				if m := s.openExplainRouteModal(); m != nil {
-					return s, window.ShowModal(m)
-				}
-			case 'k':
-				tbl.ScrollUp(1)
-			case 'j':
-				tbl.ScrollDown(1)
-			case 'K':
-				s.moveFocusedRoute(-1)
-			case 'J':
-				s.moveFocusedRoute(1)
-			case 'e':
-				if m := s.openEditorForFocused(); m != nil {
-					return s, window.ShowModal(m)
-				}
-			case 'a', 'n':
-				if m := s.openAddModal(); m != nil {
-					return s, window.ShowModal(m)
-				}
-			case 'x':
-				s.deleteFocused()
-			case '*':
-				s.setDefaultSelectedOutbound()
-			case 't':
-				if s.focusedPanel == 0 {
-					s.toggleSSRFPrivate()
-				} else if s.onBenchmark != nil {
-					s.onBenchmark()
-				}
-	case 'T', 'b', 'B':
-				if s.focusedPanel == 1 {
-					idx := s.outboundsTbl.Selected()
-					if idx >= 0 && idx < len(s.snapshot.Outbounds) &&
-						(strings.EqualFold(s.snapshot.Outbounds[idx].Type, "pool") || s.snapshot.Outbounds[idx].Pool != nil) &&
-						s.onBenchmarkGroup != nil {
-						s.benchmarkGroup(s.snapshot.Outbounds[idx].Name)
-						break
-					}
-				}
-				if s.onBenchmark != nil {
-					s.onBenchmark()
-				}
-			case 'o':
-				if s.focusedPanel == 1 {
-					s.focusedPanel = 2
-				} else {
-					s.focusedPanel = 1
-				}
-			case 'p':
-				s.focusedPanel = (s.focusedPanel + 1) % 3
-			case 'r':
-				if s.onRefresh != nil {
-					s.onRefresh()
-				}
-			case 'w':
-				if s.onSave != nil {
-					path, err := s.onSave()
-					if err != nil {
-						s.loadErr = err.Error()
-						s.statusNote = ""
-					} else {
-						s.loadErr = ""
-						if path != "" {
-							s.statusNote = "Saved: " + path
-						} else {
-							s.statusNote = "Saved routes override"
-						}
-					}
-				}
-			case '{':
-				switch s.focusedPanel {
-				case 0:
-					s.ssrfHeight = clampInt(s.ssrfHeight-1, 3, 15)
-				case 1:
-					s.outboundsPct = clampInt(s.outboundsPct-4, 15, 80)
-				case 2:
-					s.outboundsPct = clampInt(s.outboundsPct+4, 15, 80)
-				}
-			case '}':
-				switch s.focusedPanel {
-				case 0:
-					s.ssrfHeight = clampInt(s.ssrfHeight+1, 3, 15)
-				case 1:
-					s.outboundsPct = clampInt(s.outboundsPct+4, 15, 80)
-				case 2:
-					s.outboundsPct = clampInt(s.outboundsPct-4, 15, 80)
-				}
-			case '0':
-				s.resetLayout()
-			case ',':
-				tbl.PrevCol()
-			case '.':
-				tbl.NextCol()
-			case '<':
-				tbl.ResizeActiveCol(-2)
-			case '>':
-				tbl.ResizeActiveCol(2)
-			case '=':
-				tbl.ResetCols()
-			}
+		if !s.hdrRulesBtn.IsEmpty() && s.hdrRulesBtn.Contains(mMsg.X, mMsg.Y) {
+			s.setViewMode(routesViewRules)
+			return s, nil
 		}
+		if !s.hdrDiagramBtn.IsEmpty() && s.hdrDiagramBtn.Contains(mMsg.X, mMsg.Y) {
+			s.setViewMode(routesViewDiagram)
+			return s, nil
+		}
+		if !s.tableModeBtn.IsEmpty() && s.tableModeBtn.Contains(mMsg.X, mMsg.Y) {
+			s.cycleMode()
+			return s, nil
+		}
+		if !s.hdrProfileBtn.IsEmpty() && s.hdrProfileBtn.Contains(mMsg.X, mMsg.Y) {
+			s.setViewMode(routesViewRules)
+			return s, nil
+		}
+		if !s.hdrSaveBtn.IsEmpty() && s.hdrSaveBtn.Contains(mMsg.X, mMsg.Y) {
+			s.saveRoutesOverride()
+			return s, nil
+		}
+		if !s.hdrSSRFBtn.IsEmpty() && s.hdrSSRFBtn.Contains(mMsg.X, mMsg.Y) {
+			return s, window.ShowModal(s.openSSRFModal())
+		}
+	}
 
-	case tea.MouseMsg:
-		if s.outboundsTbl.IsDraggingCol() {
-			s.outboundsTbl.HandleMouse(msg, s.lastObArea)
+	if k, ok := msg.(tea.KeyMsg); ok && !k.Key.IsRelease() && k.Key.Type == input.KeyRune && !(s.viewMode == routesViewProxies && s.proxies.filterActive) {
+		switch k.Key.Rune {
+		case '1':
+			s.setViewMode(routesViewProxies)
 			return s, nil
-		}
-		if s.routesTbl.IsDraggingCol() {
-			s.routesTbl.HandleMouse(msg, s.lastRtArea)
+		case '2':
+			s.setViewMode(routesViewRules)
 			return s, nil
-		}
-		if s.panes.handleMouse(msg, func(d paneDivider, x, y int) {
-			switch d.id {
-			case "ssrf_ob":
-				s.ssrfHeight = clampInt(y-d.container.Y, 3, 15)
-			case "ob_rt":
-				remH := d.container.Height - s.ssrfHeight - 1
-				if remH > 0 {
-					pct := (y - (d.container.Y + s.ssrfHeight)) * 100 / remH
-					s.outboundsPct = clampInt(pct, 15, 80)
-				}
-			}
-		}) {
+		case '3', 'v', 'V':
+			s.setViewMode(routesViewDiagram)
 			return s, nil
-		}
-
-		if handled, clickedRow := s.outboundsTbl.HandleMouse(msg, s.lastObArea); handled {
-			s.focusedPanel = 1
-			if clickedRow >= 0 && s.obDblClick.click(clickedRow) {
-				if cmd := s.openSelectedDetail(); cmd != nil {
-					return s, cmd
-				}
+		case 'm', 'M':
+			s.cycleMode()
+			return s, nil
+		case 'g', 'G':
+			if m := s.openAddGroupModal(); m != nil {
+				return s, window.ShowModal(m)
 			}
 			return s, nil
-		}
-
-		if handled, clickedRow := s.routesTbl.HandleMouse(msg, s.lastRtArea); handled {
-			s.focusedPanel = 2
-			if clickedRow >= 0 && s.rtDblClick.click(clickedRow) {
-				if cmd := s.openSelectedDetail(); cmd != nil {
-					return s, cmd
-				}
+		case 'E':
+			if m := s.openExplainRouteModal(); m != nil {
+				return s, window.ShowModal(m)
 			}
 			return s, nil
-		}
-
-		if msg.Action == input.MousePress && msg.Button == input.MouseLeft && s.lastSSRFArea.Contains(msg.X, msg.Y) {
-			if !s.tableDiagramBtn.IsEmpty() && s.tableDiagramBtn.Contains(msg.X, msg.Y) {
-				s.diagramMode = true
-				s.syncDiagram()
-				return s, nil
+		case 'S':
+			return s, window.ShowModal(s.openSSRFModal())
+		case 'r':
+			if s.onRefresh != nil {
+				s.onRefresh()
 			}
-			if !s.tableModeBtn.IsEmpty() && s.tableModeBtn.Contains(msg.X, msg.Y) {
-				s.cycleMode()
-				return s, nil
-			}
-			s.focusedPanel = 0
-			if s.ssrfDblClick.click(0) {
-				if cmd := s.openSelectedDetail(); cmd != nil {
-					return s, cmd
-				}
-			}
+			return s, nil
+		case 'w', 'W':
+			s.saveRoutesOverride()
 			return s, nil
 		}
 	}
 
-	return s, nil
+	if s.viewMode == routesViewRules {
+		return s.updateRulesView(msg)
+	}
+	return s.updateProxiesView(msg)
+}
+
+func (s *routesScreen) saveRoutesOverride() {
+	if s.onSave == nil {
+		return
+	}
+	path, err := s.onSave()
+	if err != nil {
+		s.loadErr = err.Error()
+		s.statusNote = ""
+		return
+	}
+	s.loadErr = ""
+	if path != "" {
+		s.statusNote = "Saved: " + path
+	} else {
+		s.statusNote = "Saved routes override"
+	}
 }
 
 func (s *routesScreen) View(f *tea.Frame) {
@@ -1111,7 +1061,7 @@ func (s *routesScreen) View(f *tea.Frame) {
 		return
 	}
 
-	if s.diagramMode && s.diagram != nil {
+	if s.viewMode == routesViewDiagram && s.diagram != nil {
 		rows := layout.SplitVertical(area,
 			layout.Fixed(2),
 			layout.Flex(1),
@@ -1122,129 +1072,142 @@ func (s *routesScreen) View(f *tea.Frame) {
 		if !s.lastDiagramArea.IsEmpty() {
 			s.diagram.View(f.Buffer, s.lastDiagramArea)
 		}
-		drawFooterBar(f.Buffer, rows[2], " V:Table | Drag Card/Wire | C:Wire | Arrows:Nav | Shift+Arrows:Nudge | Wheel/HJKL:Pan | A:Auto | D:HideDead | P:Metro/Braille | N:+Rule | G:+Group | E:Explain | W:Save")
+		drawFooterBar(f.Buffer, rows[2], " 1:Proxies | 2:Rules | 3/V:Toggle | Drag Card/Wire | C:Wire | Arrows:Nav | Wheel/HJKL:Pan | A:Auto | D:HideDead | P:Metro/Braille | N:+Rule | G:+Group | E:Explain | W:Save")
 		return
 	}
 
+	s.panes.resetDividers()
 	rows := layout.SplitVertical(area,
-		layout.Fixed(s.ssrfHeight),
-		layout.Percent(s.outboundsPct),
+		layout.Fixed(2),
 		layout.Flex(1),
 		layout.Fixed(1),
 	)
+	s.drawTopHeader(f.Buffer, rows[0])
 
-	s.panes.resetDividers()
-	div1 := paneDivider{
-		id:          "ssrf_ob",
-		orientation: dividerHorizontal,
-		rect:        buffer.NewRect(area.X, rows[1].Y, area.Width, 1),
-		container:   area,
+	if s.viewMode == routesViewRules {
+		s.drawRulesView(f.Buffer, rows[1])
+		footerText := " 1:Proxies | 2:Rules | 3/V:Diagram | M:Mode | [/]:Profile | Space:Toggle | o:Outbound | n:+Rule | e:Edit | J/K:Move | x:Del | E:What-If | w:Save"
+		drawFooterBar(f.Buffer, rows[2], footerText)
+		return
 	}
-	div2 := paneDivider{
-		id:          "ob_rt",
-		orientation: dividerHorizontal,
-		rect:        buffer.NewRect(area.X, rows[2].Y, area.Width, 1),
-		container:   area,
-	}
-	s.panes.addDivider(div1)
-	s.panes.addDivider(div2)
 
-	// SSRF summary box
-	s.lastSSRFArea = rows[0]
-	ssrfBorder := cell.ColorHex("#00FF88")
-	if s.focusedPanel == 0 {
-		ssrfBorder = cell.ColorHex("#00FFAA")
+	s.drawProxiesView(f.Buffer, rows[1])
+	footerText := " 1:Proxies | 2:Rules | 3/V:Diagram | M:Mode | Tab:Pane | Enter/Space:Select | /:Filter | B:TestGrp | b:Ping | G:+Group | a:+Node | e:Edit | *:Default | S:SSRF | w:Save"
+	drawFooterBar(f.Buffer, rows[2], footerText)
+}
+
+func (s *routesScreen) drawTopHeader(buf *buffer.Buffer, area buffer.Rect) {
+	if buf == nil || area.IsEmpty() {
+		return
 	}
-	ssrfBox := style.NewStyle().
-		Border(style.BorderRounded).
-		BorderForeground(ssrfBorder)
-	ssrfBox.Draw(f.Buffer, rows[0], "")
-	drawBorderTitle(f.Buffer, rows[0], " SSRF & Policy (Space:Toggle, Enter:Edit) ", ssrfBorder)
-	ssrfInner := rows[0].Inset(1, 1)
-	if !ssrfInner.IsEmpty() {
-		maxSSRFW := max(1, ssrfInner.Width-2)
-		denyPriv := "disabled"
-		denyColor := cell.ColorHex("#FFB86C")
-		if s.snapshot.SSRF.DenyPrivateNetworks {
-			denyPriv = "enabled"
-			denyColor = cell.ColorHex("#00FF88")
+	s.hdrProxiesBtn = buffer.Rect{}
+	s.hdrRulesBtn = buffer.Rect{}
+	s.hdrDiagramBtn = buffer.Rect{}
+	s.tableDiagramBtn = buffer.Rect{}
+	s.tableModeBtn = buffer.Rect{}
+	s.hdrProfileBtn = buffer.Rect{}
+	s.hdrSaveBtn = buffer.Rect{}
+	s.hdrSSRFBtn = buffer.Rect{}
+
+	modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
+	if modeStr == "-" {
+		modeStr = "RULE"
+	}
+	modeCol := cell.ColorHex("#00FF88")
+	switch modeStr {
+	case "GLOBAL":
+		modeCol = cell.ColorHex("#00D2FF")
+	case "DIRECT":
+		modeCol = cell.ColorHex("#FFB86C")
+	}
+
+	type hdrItem struct {
+		label string
+		fg    cell.Color
+		bg    cell.Color
+		dst   *buffer.Rect
+		dst2  *buffer.Rect
+	}
+
+	pxFg, pxBg := cell.ColorHex("#D0D0E0"), cell.Color256(236)
+	if s.viewMode == routesViewProxies {
+		pxFg, pxBg = cell.Color256(16), cell.ColorHex("#00FFAA")
+	}
+	rlFg, rlBg := cell.ColorHex("#D0D0E0"), cell.Color256(236)
+	if s.viewMode == routesViewRules {
+		rlFg, rlBg = cell.Color256(16), cell.ColorHex("#00FFAA")
+	}
+	dgFg, dgBg := cell.ColorHex("#00D2FF"), cell.Color256(236)
+	if s.viewMode == routesViewDiagram {
+		dgFg, dgBg = cell.Color256(16), cell.ColorHex("#00D2FF")
+	}
+
+	profName := emptyDash(s.snapshot.ActiveRuleProfile)
+	defName := emptyDash(s.snapshot.DefaultOutbound)
+
+	items := []hdrItem{
+		{" [1] Proxies ", pxFg, pxBg, &s.hdrProxiesBtn, nil},
+		{" [2] Rules ", rlFg, rlBg, &s.hdrRulesBtn, nil},
+		{" [3] Diagram [V] ", dgFg, dgBg, &s.hdrDiagramBtn, &s.tableDiagramBtn},
+		{" MODE:" + modeStr + " ", cell.Color256(16), modeCol, &s.tableModeBtn, nil},
+		{" Profile:" + profName + " ", cell.ColorHex("#BD93F9"), cell.Color256(236), &s.hdrProfileBtn, nil},
+		{" [w] Save ", cell.ColorHex("#00FF88"), cell.Color256(236), &s.hdrSaveBtn, nil},
+	}
+
+	x := area.X + 1
+	y := area.Y
+	for _, it := range items {
+		w := len([]rune(it.label))
+		if x+w > area.Right() {
+			break
 		}
-		modeStr := strings.ToUpper(emptyDash(s.snapshot.Mode))
-		if modeStr == "-" {
-			modeStr = "RULE"
+		buf.SetString(x, y, it.label, it.fg, it.bg, cell.AttrBold)
+		r := buffer.NewRect(x, y, w, 1)
+		if it.dst != nil {
+			*it.dst = r
 		}
-		line1 := fmt.Sprintf("Mode: %s  |  DenyPrivateNetworks: %s  |  Default: %s", modeStr, denyPriv, emptyDash(s.snapshot.DefaultOutbound))
-		drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y, maxSSRFW, line1, denyColor, cell.DefaultColor(), 0)
-		s.tableModeBtn = buffer.Rect{}
-		s.tableDiagramBtn = buffer.Rect{}
-		diagLabel := " [V] Diagram ◈ "
-		modeBtnLabel := " [M] " + modeStr + " "
-		diagW := len([]rune(diagLabel))
-		modeW := len([]rune(modeBtnLabel))
-		line1Len := len([]rune(line1))
-		if ssrfInner.Width >= line1Len+diagW+modeW+5 {
-			diagX := ssrfInner.Right() - diagW - 1
-			modeX := diagX - modeW - 1
-			modeCol := cell.ColorHex("#00FF88")
-			switch modeStr {
-			case "GLOBAL":
-				modeCol = cell.ColorHex("#00D2FF")
-			case "DIRECT":
-				modeCol = cell.ColorHex("#FFB86C")
-			}
-			f.Buffer.SetString(modeX, ssrfInner.Y, modeBtnLabel, cell.Color256(16), modeCol, cell.AttrBold)
-			f.Buffer.SetString(diagX, ssrfInner.Y, diagLabel, cell.Color256(16), cell.ColorHex("#00D2FF"), cell.AttrBold)
-			s.tableModeBtn = buffer.NewRect(modeX, ssrfInner.Y, modeW, 1)
-			s.tableDiagramBtn = buffer.NewRect(diagX, ssrfInner.Y, diagW, 1)
+		if it.dst2 != nil {
+			*it.dst2 = r
 		}
-		if ssrfInner.Height > 1 {
-			line2 := fmt.Sprintf("AllowCIDRs: [%s]  |  DenyCIDRs: [%s]",
-				strings.Join(s.snapshot.SSRF.AllowCIDRs, ", "),
-				strings.Join(s.snapshot.SSRF.DenyCIDRs, ", "))
-			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+1, maxSSRFW, line2, cell.ColorHex("#D0D0E0"), cell.DefaultColor(), 0)
-		}
-		if s.loadErr != "" && ssrfInner.Height > 2 {
-			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+2, maxSSRFW, "Err: "+s.loadErr, cell.ColorHex("#FF5555"), cell.DefaultColor(), 0)
-		} else if s.statusNote != "" && ssrfInner.Height > 2 {
-			drawClippedLine(f.Buffer, ssrfInner.X+1, ssrfInner.Y+2, maxSSRFW, s.statusNote, cell.ColorHex("#00FF88"), cell.DefaultColor(), 0)
-		}
+		x += w + 1
 	}
 
-	// Outbounds & Pools
-	obBorder := cell.ColorHex("#7D56F4")
-	if s.focusedPanel == 1 {
-		obBorder = cell.ColorHex("#00FFAA")
-	}
-	obBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(obBorder)
-	obBox.Draw(f.Buffer, rows[1], "")
-	drawBorderTitle(f.Buffer, rows[1], " Outbounds & Pools (* = default) ", obBorder)
-	s.lastObArea = rows[1].Inset(1, 1)
-	if !s.lastObArea.IsEmpty() {
-		s.outboundsTbl.Draw(f.Buffer, s.lastObArea)
+	if x < area.Right()-4 {
+		defTxt := "Default: " + defName
+		drawClippedLine(buf, x, y, area.Right()-x-1, defTxt, cell.ColorHex("#8892B0"), cell.DefaultColor(), cell.AttrNone)
 	}
 
-	// Routes
-	rtBorder := cell.ColorHex("#7D56F4")
-	if s.focusedPanel == 2 {
-		rtBorder = cell.ColorHex("#00FFAA")
+	if area.Height < 2 {
+		return
 	}
-	rtBox := style.NewStyle().Border(style.BorderRounded).BorderForeground(rtBorder)
-	rtBox.Draw(f.Buffer, rows[2], "")
-	drawBorderTitle(f.Buffer, rows[2], " Routing Rules ", rtBorder)
-	s.lastRtArea = rows[2].Inset(1, 1)
-	if !s.lastRtArea.IsEmpty() {
-		s.routesTbl.Draw(f.Buffer, s.lastRtArea)
+	y2 := area.Y + 1
+	buf.SetString(area.X, y2, strings.Repeat("─", area.Width), cell.ColorHex("#3A3B52"), cell.DefaultColor(), cell.AttrNone)
+
+	ssrfState := "OFF"
+	ssrfCol := cell.ColorHex("#FFB86C")
+	if s.snapshot.SSRF.DenyPrivateNetworks {
+		ssrfState = "ON"
+		ssrfCol = cell.ColorHex("#00FF88")
+	}
+	ssrfLbl := " [S] SSRF:DenyPriv=" + ssrfState + " "
+	ssrfW := len([]rune(ssrfLbl))
+	if area.Width > ssrfW+4 {
+		buf.SetString(area.X+1, y2, ssrfLbl, ssrfCol, cell.DefaultColor(), cell.AttrBold)
+		s.hdrSSRFBtn = buffer.NewRect(area.X+1, y2, ssrfW, 1)
 	}
 
-	if s.panes.isDragging("ssrf_ob") {
-		drawDividerHighlight(f.Buffer, div1)
+	note := ""
+	noteCol := cell.ColorHex("#00FF88")
+	if s.loadErr != "" {
+		note = "Err: " + s.loadErr
+		noteCol = cell.ColorHex("#FF5555")
+	} else if s.statusNote != "" {
+		note = s.statusNote
 	}
-	if s.panes.isDragging("ob_rt") {
-		drawDividerHighlight(f.Buffer, div2)
+	if note != "" && area.Width > ssrfW+8 {
+		nx := area.X + ssrfW + 3
+		drawClippedLine(buf, nx, y2, area.Right()-nx-1, " "+note+" ", noteCol, cell.DefaultColor(), cell.AttrNone)
 	}
-
-	footerText := " V:Diagram | M:Mode | G:Group | E:Explain | B/T:Ping | Enter:Info | e:Edit | a:Add | x:Del | w:Save | /:Omni"
-	drawFooterBar(f.Buffer, rows[3], footerText)
 }
 
 func formatSubjectOrProcess(m trectacore.MatchRule) string {
@@ -1344,7 +1307,8 @@ func (s *routesScreen) drawDiagramHeader(buf *buffer.Buffer, area buffer.Rect) {
 		bg    cell.Color
 	}{
 		{"mode", " [M] MODE:" + modeStr + " ", cell.Color256(16), modeColor},
-		{"view", " [V] Table ", cell.ColorHex("#D0D0E0"), cell.Color256(236)},
+		{"proxies", " [1] Proxies ", cell.ColorHex("#D0D0E0"), cell.Color256(236)},
+		{"rules", " [2] Rules ", cell.ColorHex("#D0D0E0"), cell.Color256(236)},
 		{"add_rule", " [N] +Rule ", cell.ColorHex("#00FFAA"), cell.Color256(236)},
 		{"add_group", " [G] +Group ", cell.ColorHex("#00D2FF"), cell.Color256(236)},
 		{"explain", " [E] What-If ", cell.ColorHex("#BD93F9"), cell.Color256(236)},
@@ -1376,6 +1340,15 @@ func (s *routesScreen) drawDiagramHeader(buf *buffer.Buffer, area buffer.Rect) {
 			noteCol = cell.ColorHex("#FF5555")
 		} else if s.statusNote != "" {
 			note = s.statusNote
+		} else if s.snapshot.ActiveRuleProfile != "" || len(s.snapshot.RouteGroups) > 0 {
+			enabled := 0
+			for _, g := range s.snapshot.RouteGroups {
+				if g.Enabled {
+					enabled++
+				}
+			}
+			note = fmt.Sprintf("Profile:%s Groups:%d/%d", emptyDash(s.snapshot.ActiveRuleProfile), enabled, len(s.snapshot.RouteGroups))
+			noteCol = cell.ColorHex("#BD93F9")
 		}
 		if note != "" {
 			drawClippedLine(buf, x+1, y, area.Right()-x-2, note, noteCol, cell.DefaultColor(), 0)

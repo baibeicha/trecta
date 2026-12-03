@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -152,8 +153,11 @@ func NewDashboard(source DataSource, sender fgui.Sender) *Dashboard {
 	d.traffic.SetPhase3Handlers(d.setModeSync, d.quickAddRouteSync, d.triggerLeakCheckAsync)
 	d.routes.SetBenchmarkHandler(d.triggerBenchmarkAsync)
 	d.routes.SetPhase3Handlers(d.setModeSync, d.explainRouteSync, d.selectGroupMemberSync, d.benchmarkGroupSync, d.saveDiagramSync, d.openAppPickerModal)
+	d.routes.SetRuleGroupHandlers(d.toggleRuleGroupSync, d.activateRuleProfileSync)
 	d.settings.SetProbeSubHandlers(d.triggerProbeAsync, d.updateSubscriptionsSync, d.saveSubscriptionsSync)
 	d.settings.SetModeHandler(d.setModeSync)
+	d.settings.SetAutostartHandler(d.setAutostartSync)
+	d.settings.SetSwitchConfigHandler(d.switchConfigSync)
 	d.share = newShareScreen(func(host string) (share.Bundle, error) {
 		if d.source == nil {
 			return share.Bundle{}, nil
@@ -177,6 +181,84 @@ func (d *Dashboard) setModeSync(mode string) error {
 		go d.source.Refresh(context.Background(), d.sender)
 	}
 	return err
+}
+
+func (d *Dashboard) toggleRuleGroupSync(name string, enabled bool, outbound string) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := d.source.ToggleRuleGroup(ctx, name, enabled, outbound)
+	state := "disabled"
+	if enabled {
+		state = "enabled"
+	}
+	detail := state
+	if outbound != "" {
+		detail = fmt.Sprintf("%s -> %s", state, outbound)
+	}
+	d.toastResult(err, "Rule group update failed", "Rule Group "+name, detail, "Updated")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
+}
+
+func (d *Dashboard) activateRuleProfileSync(profile string) error {
+	if d.source == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err := d.source.ActivateRuleProfile(ctx, profile)
+	d.toastResult(err, "Profile switch failed", "Rule Profile", profile, "Activated")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return err
+}
+
+func (d *Dashboard) setAutostartSync(enable bool) (daemon.SettingsSnapshot, error) {
+	if d.source == nil {
+		return daemon.SettingsSnapshot{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snap, err := d.source.SetAutostart(ctx, enable)
+	title := "Autostart disabled"
+	detail := "Removed login entry for trecta serve"
+	if enable {
+		title = "Autostart enabled"
+		if snap.AutostartBackend != "" {
+			detail = fmt.Sprintf("Registered trecta serve (%s)", snap.AutostartBackend)
+		} else {
+			detail = "Registered trecta serve on login"
+		}
+	}
+	d.toastResult(err, "Autostart failed", title, detail, "")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return snap, err
+}
+
+func (d *Dashboard) switchConfigSync(path string) (daemon.SettingsSnapshot, error) {
+	if d.source == nil {
+		return daemon.SettingsSnapshot{}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snap, err := d.source.SwitchConfig(ctx, path)
+	detail := filepath.Base(snap.ConfigPath)
+	if detail == "" || detail == "." {
+		detail = path
+	}
+	d.toastResult(err, "Config switch failed", "Config switched", detail, "Active config updated")
+	if err == nil && d.sender != nil {
+		go d.source.Refresh(context.Background(), d.sender)
+	}
+	return snap, err
 }
 
 func (d *Dashboard) quickAddRouteSync(rule trectacore.RouteConfig) error {
@@ -468,8 +550,8 @@ func (d *Dashboard) dispatchDataMsg(msg tea.Msg) bool {
 
 type tabRouterScreen struct {
 	window.BaseScreen
-	inner     window.Screen
-	dispatch  func(tea.Msg) bool
+	inner    window.Screen
+	dispatch func(tea.Msg) bool
 }
 
 func (d *Dashboard) wrapTab(inner window.Screen) window.Screen {
@@ -608,6 +690,17 @@ func (d *Dashboard) OpenOmnibar() {
 			},
 		},
 		{
+			Title:       "Switch Config File",
+			Description: "Jump to Settings to switch active .yaml config",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabSettings)
+				if d.settings != nil && d.settings.hasSnap {
+					return window.ShowModal(d.settings.openSwitchConfigModal())
+				}
+				return nil
+			},
+		},
+		{
 			Title:       "Reload Config",
 			Description: "Reload trectacore routing and SSRF configuration",
 			Action: func() tea.Cmd {
@@ -616,9 +709,20 @@ func (d *Dashboard) OpenOmnibar() {
 		},
 		{
 			Title:       sysTitle,
-			Description: "Toggle OS WinINET / system proxy configuration live",
+			Description: "Toggle OS system proxy configuration live",
 			Action: func() tea.Cmd {
 				return d.toggleSysProxyCmd(app, toggleSysEnable)
+			},
+		},
+		{
+			Title:       "Toggle Autostart (trecta serve on Login)",
+			Description: "Enable or disable OS autostart for trecta serve (Windows Run / Linux systemd-user)",
+			Action: func() tea.Cmd {
+				app.SetActiveTab(TabSettings)
+				if d.settings != nil && d.settings.hasSnap {
+					return d.settings.toggleAutostart()
+				}
+				return nil
 			},
 		},
 		{
@@ -738,8 +842,7 @@ func (d *Dashboard) OpenOmnibar() {
 			Action: func() tea.Cmd {
 				app.SetActiveTab(TabRoutes)
 				if d.routes != nil {
-					d.routes.diagramMode = !d.routes.diagramMode
-					d.routes.syncDiagram()
+					d.routes.toggleDiagramMode()
 				}
 				return nil
 			},
