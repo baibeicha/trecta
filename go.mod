@@ -3,14 +3,14 @@ module github.com/baibeicha/trecta
 go 1.27.3
 
 require (
-	github.com/baibeicha/flecta v0.0.0
-	github.com/baibeicha/flecta/config/yaml v0.0.0
-	github.com/baibeicha/flecta/db/sqlite v0.0.0
-	github.com/baibeicha/flecta/goatui v0.0.0
-	github.com/baibeicha/goatui v0.0.0-20261007082407-321beb4df108
-	github.com/baibeicha/trectacore v0.0.0
-	github.com/baibeicha/trectacore/tun v0.0.0
-	github.com/baibeicha/trectacore/xtransports v0.0.0
+	github.com/baibeicha/flecta v0.1.0-b.1
+	github.com/baibeicha/flecta/config/yaml v0.1.0-b.1
+	github.com/baibeicha/flecta/db/sqlite v0.1.0-b.1
+	github.com/baibeicha/flecta/goatui v0.1.0-b.1
+	github.com/baibeicha/goatui v0.1.0-b.1
+	github.com/baibeicha/trectacore v0.1.0-b.1
+	github.com/baibeicha/trectacore/tun v0.1.0-b.2
+	github.com/baibeicha/trectacore/xtransports v0.1.0-b.2
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -42,15 +42,4 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 	modernc.org/sqlite v1.63.0 // indirect
-)
-
-replace (
-	github.com/baibeicha/flecta => ../../flecta
-	github.com/baibeicha/flecta/config/yaml => ../../flecta/config/yaml
-	github.com/baibeicha/flecta/db/sqlite => ../../flecta/db/sqlite
-	github.com/baibeicha/flecta/goatui => ../../flecta/goatui
-	github.com/baibeicha/goatui => ../../goatui
-	github.com/baibeicha/trectacore => ../trectacore
-	github.com/baibeicha/trectacore/tun => ../trectacore/tun
-	github.com/baibeicha/trectacore/xtransports => ../trectacore/xtransports
 )
