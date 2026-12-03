@@ -461,12 +461,17 @@ func parseVLESSURI(u *url.URL) (trectacore.OutboundConfig, string, error) {
 		return trectacore.OutboundConfig{}, "", fmt.Errorf("vless: %w", err)
 	}
 
+	transport := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	if transport == "raw" {
+		transport = "tcp"
+	}
+
 	ob := trectacore.OutboundConfig{
 		Type:               "vless",
 		Addr:               addr,
 		UUID:               uuid,
 		ServerName:         strings.TrimSpace(firstNonEmpty(q.Get("sni"), q.Get("peer"))),
-		Transport:          strings.ToLower(strings.TrimSpace(q.Get("type"))),
+		Transport:          transport,
 		Path:               q.Get("path"),
 		HostHeader:         strings.TrimSpace(q.Get("host")),
 		Flow:               strings.TrimSpace(q.Get("flow")),
