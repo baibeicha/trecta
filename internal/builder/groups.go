@@ -15,6 +15,14 @@ const (
 	maxTopNodes    = 10
 )
 
+// RulesTemplate defines reusable route groups and rule profiles loaded from an external YAML file.
+type RulesTemplate struct {
+	RouteGroups       []trectacore.RouteGroupConfig  `json:"route_groups,omitempty" yaml:"route_groups,omitempty"`
+	RuleProfiles      []trectacore.RuleProfileConfig `json:"rule_profiles,omitempty" yaml:"rule_profiles,omitempty"`
+	ActiveRuleProfile string                         `json:"active_rule_profile,omitempty" yaml:"active_rule_profile,omitempty"`
+	DefaultOutbound   string                         `json:"default_outbound,omitempty" yaml:"default_outbound,omitempty"`
+}
+
 // GroupOptions controls outbound naming, pool hierarchy generation, and
 // starter route group seeding.
 type GroupOptions struct {
@@ -23,6 +31,7 @@ type GroupOptions struct {
 	WithRules      bool
 	DefaultToProxy bool
 	TestURL        string
+	CustomRules    *RulesTemplate
 }
 
 // BuildResult holds the generated public outbounds, auto-managed pools,
@@ -294,7 +303,16 @@ func Build(existing *trectacore.Config, kept []TestedCandidate, opts GroupOption
 		res.AutoPoolNames = append(res.AutoPoolNames, "Proxy")
 	}
 
-	if !hasExistingRules && (opts.WithRules || existing == nil) {
+	if opts.CustomRules != nil {
+		res.RouteGroups = append([]trectacore.RouteGroupConfig(nil), opts.CustomRules.RouteGroups...)
+		res.RuleProfiles = append([]trectacore.RuleProfileConfig(nil), opts.CustomRules.RuleProfiles...)
+		if opts.CustomRules.ActiveRuleProfile != "" {
+			res.ActiveRuleProfile = opts.CustomRules.ActiveRuleProfile
+		} else if len(res.RuleProfiles) > 0 {
+			res.ActiveRuleProfile = res.RuleProfiles[0].Name
+		}
+		res.SeededRules = len(res.RouteGroups) > 0 || len(res.RuleProfiles) > 0 || res.ActiveRuleProfile != ""
+	} else if !hasExistingRules && (opts.WithRules || existing == nil) {
 		devOutbound := "Proxy"
 		if personalPoolName != "" {
 			devOutbound = personalPoolName
@@ -321,7 +339,9 @@ func Build(existing *trectacore.Config, kept []TestedCandidate, opts GroupOption
 		res.ActiveRuleProfile = existing.ActiveRuleProfile
 	}
 
-	if hasProxyPool && (prevDefault == "" || prevDefault == "direct" || opts.DefaultToProxy) {
+	if opts.CustomRules != nil && strings.TrimSpace(opts.CustomRules.DefaultOutbound) != "" {
+		res.DefaultOutbound = strings.TrimSpace(opts.CustomRules.DefaultOutbound)
+	} else if hasProxyPool && (prevDefault == "" || prevDefault == "direct" || opts.DefaultToProxy) {
 		res.DefaultOutbound = "Proxy"
 	} else if prevDefault != "" {
 		res.DefaultOutbound = prevDefault

@@ -1018,6 +1018,8 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	groupBy := fs.String("group-by", "auto", "auto-grouping mode (auto|protocol|source|both)")
 	prefix := fs.String("prefix", "pub:", "name prefix for managed public outbounds")
 	withRules := fs.Bool("with-rules", true, "seed starter route_groups and rule_profiles when empty")
+	rulesFile := fs.String("rules-file", "", "path to YAML file with custom route_groups and rule_profiles")
+	rulesAlias := fs.String("rules", "", "alias for --rules-file")
 	recursive := fs.Bool("recursive", false, "recursively walk directory inputs")
 	insecure := fs.Bool("insecure", false, "skip TLS verification when fetching subscription URLs")
 	noCheck := fs.Bool("no-check", false, "skip live latency probing and keep all deduplicated nodes")
@@ -1093,12 +1095,26 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	summary.TotalParsed = len(cands)
 	summary.DedupRemoved = dropped
 
+	rulesPath := strings.TrimSpace(*rulesFile)
+	if rulesPath == "" {
+		rulesPath = strings.TrimSpace(*rulesAlias)
+	}
+	var customRules *builder.RulesTemplate
+	if rulesPath != "" {
+		tpl, err := config.LoadRulesTemplate(rulesPath)
+		if err != nil {
+			return err
+		}
+		customRules = tpl
+	}
+
 	buildRes := builder.Build(existing, summary.Kept, builder.GroupOptions{
 		Prefix:         *prefix,
 		GroupBy:        *groupBy,
 		WithRules:      *withRules,
 		DefaultToProxy: true,
 		TestURL:        *testURL,
+		CustomRules:    customRules,
 	})
 
 	if err := config.MergeAndWriteYAML(targetPath, buildRes, config.MergeOptions{

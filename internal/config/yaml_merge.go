@@ -13,6 +13,32 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// LoadRulesTemplate reads reusable route_groups, rule_profiles, active_rule_profile,
+// and optional default_outbound from a YAML file (either top-level or nested under trecta:).
+func LoadRulesTemplate(path string) (*builder.RulesTemplate, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("config: read rules file %q: %w", path, err)
+	}
+	var wrapper struct {
+		Trecta *builder.RulesTemplate `yaml:"trecta"`
+	}
+	if err := yaml.Unmarshal(raw, &wrapper); err != nil {
+		return nil, fmt.Errorf("config: parse rules file %q: %w", path, err)
+	}
+	if wrapper.Trecta != nil && (len(wrapper.Trecta.RouteGroups) > 0 || len(wrapper.Trecta.RuleProfiles) > 0 || wrapper.Trecta.ActiveRuleProfile != "" || wrapper.Trecta.DefaultOutbound != "") {
+		return wrapper.Trecta, nil
+	}
+	var flat builder.RulesTemplate
+	if err := yaml.Unmarshal(raw, &flat); err != nil {
+		return nil, fmt.Errorf("config: parse rules file %q: %w", path, err)
+	}
+	if len(flat.RouteGroups) == 0 && len(flat.RuleProfiles) == 0 && flat.ActiveRuleProfile == "" && flat.DefaultOutbound == "" {
+		return nil, fmt.Errorf("config: rules file %q contains no route_groups or rule_profiles", path)
+	}
+	return &flat, nil
+}
+
 // MergeOptions controls how MergeAndWriteYAML updates or creates a trecta YAML file.
 type MergeOptions struct {
 	SourcePath string // Optional base YAML path to read AST from when writing to a different targetPath

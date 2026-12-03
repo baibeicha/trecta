@@ -271,3 +271,68 @@ flecta:
 		t.Fatalf("expected DefaultOutbound=Proxy, got %q", loadedOut.DefaultOutbound)
 	}
 }
+
+func TestLoadRulesTemplateAndBuild(t *testing.T) {
+	dir := t.TempDir()
+	rulesPath := filepath.Join(dir, "rules.yaml")
+	outPath := filepath.Join(dir, "out.yaml")
+
+	rulesYAML := `route_groups:
+  - name: BY-RU-Direct
+    enabled: true
+    outbound: direct
+    routes:
+      - match:
+          domain_suffix: [".by", ".ru"]
+        outbound: direct
+  - name: Apps-Direct
+    enabled: true
+    outbound: direct
+    routes:
+      - match:
+          process_names: ["dsh", "opencode"]
+        outbound: direct
+rule_profiles:
+  - name: Custom
+    enabled_groups: ["BY-RU-Direct", "Apps-Direct"]
+    default_outbound: Proxy
+    mode: rule
+active_rule_profile: Custom
+`
+	if err := os.WriteFile(rulesPath, []byte(rulesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tpl, err := LoadRulesTemplate(rulesPath)
+	if err != nil {
+		t.Fatalf("LoadRulesTemplate failed: %v", err)
+	}
+
+	res := builder.Build(nil, []builder.TestedCandidate{
+		{
+			Candidate: sub.LoadedCandidate{
+				SourceName: "feed",
+				Tag:        "node1",
+				Outbound: trectacore.OutboundConfig{
+					Name: "node1",
+					Type: "socks5",
+					Addr: "198.51.100.3:1080",
+				},
+			},
+			LatencyMS: 30,
+		},
+	}, builder.GroupOptions{
+		DefaultToProxy: true,
+		CustomRules:    tpl,
+	})
+
+	if err := MergeAndWriteYAML(outPath, res, MergeOptions{Fresh: true}); err != nil {
+		t.Fatalf("MergeAndWriteYAML failed: %v", err)
+	}
+	cfg, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.ActiveRuleProfile != "Custom" || len(cfg.RouteGroups) != 2 || cfg.RouteGroups[0].Name != "BY-RU-Direct" {
+		t.Fatalf("unexpected loaded custom rules: profile=%q groups=%+v", cfg.ActiveRuleProfile, cfg.RouteGroups)
+	}
+}
