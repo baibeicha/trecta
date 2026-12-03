@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +31,11 @@ type RoutesOverride struct {
 	Mode            string                          `json:"mode,omitempty"`
 	DefaultOutbound string                          `json:"default_outbound,omitempty"`
 	SSRF            *trectacore.SSRFConfig          `json:"ssrf,omitempty"`
-	Routes          []trectacore.RouteConfig        `json:"routes,omitempty"`
-	Outbounds       []trectacore.OutboundConfig     `json:"outbounds,omitempty"`
+	Routes            []trectacore.RouteConfig       `json:"routes,omitempty"`
+	RouteGroups       []trectacore.RouteGroupConfig  `json:"route_groups,omitempty"`
+	RuleProfiles      []trectacore.RuleProfileConfig `json:"rule_profiles,omitempty"`
+	ActiveRuleProfile string                         `json:"active_rule_profile,omitempty"`
+	Outbounds         []trectacore.OutboundConfig    `json:"outbounds,omitempty"`
 	DNS             *trectacore.DNSConfig           `json:"dns,omitempty"`
 	MITM            *trectacore.MITMConfig          `json:"mitm,omitempty"`
 	VCR             *trectacore.VCRConfig           `json:"vcr,omitempty"`
@@ -86,6 +91,136 @@ func SaveRoutesOverride(configPath string, ov RoutesOverride) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// ConfigEntry describes a discovered trecta configuration file.
+type ConfigEntry struct {
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Active bool   `json:"active"`
+}
+
+func canonicalConfigKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	} else {
+		abs = filepath.Clean(abs)
+	}
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	return abs
+}
+
+func isConfigCandidate(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".routes.json") || strings.HasSuffix(lower, ".bak") {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".yaml", ".yml", ".json":
+		return true
+	default:
+		return false
+	}
+}
+
+// DiscoverConfigs scans candidate directories (activePath's directory if non-empty,
+// the working directory, and os.UserConfigDir()/trecta) non-recursively for trecta
+// configuration files, deduplicates them, marks activePath as Active, and returns
+// them sorted alphabetically by Name.
+func DiscoverConfigs(activePath string) []ConfigEntry {
+	activeTrimmed := strings.TrimSpace(activePath)
+	var activeKey string
+	if activeTrimmed != "" {
+		activeKey = canonicalConfigKey(activeTrimmed)
+	}
+
+	var dirs []string
+	if activeTrimmed != "" {
+		dirs = append(dirs, filepath.Dir(activeTrimmed))
+	}
+	dirs = append(dirs, ".")
+	if userDir, err := os.UserConfigDir(); err == nil && userDir != "" {
+		dirs = append(dirs, filepath.Join(userDir, "trecta"))
+	}
+
+	seenDirs := make(map[string]struct{}, len(dirs))
+	seenFiles := make(map[string]ConfigEntry)
+
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		dirKey := canonicalConfigKey(dir)
+		if _, ok := seenDirs[dirKey]; ok {
+			continue
+		}
+		seenDirs[dirKey] = struct{}{}
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			if de.IsDir() || !isConfigCandidate(de.Name()) {
+				continue
+			}
+			fullPath := filepath.Join(dir, de.Name())
+			if abs, err := filepath.Abs(fullPath); err == nil {
+				fullPath = abs
+			} else {
+				fullPath = filepath.Clean(fullPath)
+			}
+			key := canonicalConfigKey(fullPath)
+			if _, exists := seenFiles[key]; exists {
+				continue
+			}
+			seenFiles[key] = ConfigEntry{
+				Name:   filepath.Base(fullPath),
+				Path:   fullPath,
+				Active: activeKey != "" && key == activeKey,
+			}
+		}
+	}
+
+	if activeTrimmed != "" {
+		if entry, exists := seenFiles[activeKey]; exists {
+			entry.Active = true
+			seenFiles[activeKey] = entry
+		} else {
+			fullActive := activeTrimmed
+			if abs, err := filepath.Abs(activeTrimmed); err == nil {
+				fullActive = abs
+			} else {
+				fullActive = filepath.Clean(activeTrimmed)
+			}
+			seenFiles[activeKey] = ConfigEntry{
+				Name:   filepath.Base(fullActive),
+				Path:   fullActive,
+				Active: true,
+			}
+		}
+	}
+
+	out := make([]ConfigEntry, 0, len(seenFiles))
+	for _, entry := range seenFiles {
+		out = append(out, entry)
+	}
+	slices.SortFunc(out, func(a, b ConfigEntry) int {
+		if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
 }
 
 var defaultConfigCandidates = []string{
@@ -170,6 +305,15 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 	}
 	if ov.Routes != nil {
 		cfg.Routes = ov.Routes
+	}
+	if ov.RouteGroups != nil {
+		cfg.RouteGroups = ov.RouteGroups
+	}
+	if ov.RuleProfiles != nil {
+		cfg.RuleProfiles = ov.RuleProfiles
+	}
+	if ov.ActiveRuleProfile != "" {
+		cfg.ActiveRuleProfile = ov.ActiveRuleProfile
 	}
 	if len(ov.Outbounds) > 0 {
 		existing := make(map[string]trectacore.OutboundConfig, len(cfg.Outbounds))

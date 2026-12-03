@@ -13,6 +13,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,8 +24,10 @@ import (
 
 	"github.com/baibeicha/flecta/events"
 	"github.com/baibeicha/flecta/web"
+	"github.com/baibeicha/flecta/web/health"
 	"github.com/baibeicha/flecta/web/openapi"
 	"github.com/baibeicha/flecta/web/sse"
+	"github.com/baibeicha/trecta/internal/autostart"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/share"
@@ -42,45 +47,80 @@ import (
 
 // Options configures the Daemon service.
 type Options struct {
-	ListenAddr     string
-	ListenOverride bool
-	ConfigPath     string
-	EnvPath        string
-	EnvExplicit    bool
-	Config         *trectacore.Config
-	SysProxy       bool
-	TUN            bool
-	MITM           bool
-	VCRMode        string
-	VCRDB          string
+	ListenAddr       string
+	ListenOverride   bool
+	AdminAddr        string
+	ConfigPath       string
+	EnvPath          string
+	EnvExplicit      bool
+	Config           *trectacore.Config
+	SysProxy         bool
+	TUN              bool
+	MITM             bool
+	VCRMode          string
+	VCRDB            string
+	AutostartManager *autostart.Manager
 }
 
 // SettingsSnapshot represents all live-tunable modes and configuration values
 // exposed via GET/POST /api/v1/settings and edited in the TUI Settings tab.
 type SettingsSnapshot struct {
-	ConfigPath      string                      `json:"config_path,omitempty"`
-	OverridePath    string                      `json:"override_path,omitempty"`
-	EnvPath         string                      `json:"env_path,omitempty"`
-	Mode            string                      `json:"mode"`
-	Listeners       []trectacore.ListenerConfig `json:"listeners"`
-	DefaultOutbound string                      `json:"default_outbound"`
-	SSRF            trectacore.SSRFConfig       `json:"ssrf"`
-	DNS             trectacore.DNSConfig          `json:"dns"`
-	MITM            trectacore.MITMConfig         `json:"mitm"`
-	VCR             trectacore.VCRConfig          `json:"vcr"`
-	TUN             trectacore.TUNConfig          `json:"tun"`
-	SysProxy        trectacore.SysProxyConfig     `json:"sysproxy"`
-	LatencyTest     trectacore.LatencyConfig      `json:"latency_test"`
-	Subscriptions   []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
-	SubStatuses     []sub.Status                  `json:"sub_statuses,omitempty"`
-	ChaosDisabled   bool                          `json:"chaos_disabled"`
-	ChaosRulesCount int                         `json:"chaos_rules_count"`
-	DialTimeout     time.Duration               `json:"dial_timeout"`
-	IdleTimeout     time.Duration               `json:"idle_timeout"`
-	RingBufferSize  int                         `json:"ring_buffer_size"`
-	OutboundNames   []string                    `json:"outbound_names,omitempty"`
-	TUNActive       bool                        `json:"tun_active"`
-	SysProxyActive  bool                        `json:"sysproxy_active"`
+	ConfigPath       string                          `json:"config_path,omitempty"`
+	OverridePath     string                          `json:"override_path,omitempty"`
+	EnvPath          string                          `json:"env_path,omitempty"`
+	Mode             string                          `json:"mode"`
+	Listeners        []trectacore.ListenerConfig     `json:"listeners"`
+	DefaultOutbound  string                          `json:"default_outbound"`
+	SSRF             trectacore.SSRFConfig           `json:"ssrf"`
+	DNS              trectacore.DNSConfig            `json:"dns"`
+	MITM             trectacore.MITMConfig           `json:"mitm"`
+	VCR              trectacore.VCRConfig            `json:"vcr"`
+	TUN              trectacore.TUNConfig            `json:"tun"`
+	SysProxy         trectacore.SysProxyConfig       `json:"sysproxy"`
+	LatencyTest      trectacore.LatencyConfig        `json:"latency_test"`
+	Subscriptions    []trectacore.SubscriptionConfig `json:"subscriptions,omitempty"`
+	SubStatuses      []sub.Status                    `json:"sub_statuses,omitempty"`
+	ChaosDisabled    bool                            `json:"chaos_disabled"`
+	ChaosRulesCount  int                             `json:"chaos_rules_count"`
+	DialTimeout      time.Duration                   `json:"dial_timeout"`
+	IdleTimeout      time.Duration                   `json:"idle_timeout"`
+	RingBufferSize   int                             `json:"ring_buffer_size"`
+	OutboundNames    []string                        `json:"outbound_names,omitempty"`
+	TUNActive        bool                            `json:"tun_active"`
+	SysProxyActive   bool                            `json:"sysproxy_active"`
+	TUNError         string                          `json:"tun_error,omitempty"`
+	SysProxyError    string                          `json:"sysproxy_error,omitempty"`
+	AutostartEnabled bool                            `json:"autostart_enabled"`
+	AutostartBackend string                          `json:"autostart_backend,omitempty"`
+	AutostartTarget  string                          `json:"autostart_target,omitempty"`
+	AutostartError   string                          `json:"autostart_error,omitempty"`
+	AvailableConfigs []config.ConfigEntry            `json:"available_configs,omitempty"`
+}
+
+// HealthCheckItem describes one backend subsystem check result.
+type HealthCheckItem struct {
+	Name   string `json:"name"`
+	OK     bool   `json:"ok"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// BackendHealthStatus summarizes trecta backend readiness and runtime subsystems
+// via GET /api/v1/health and Inspector Health checks.
+type BackendHealthStatus struct {
+	Healthy         bool              `json:"healthy"`
+	PID             int               `json:"pid"`
+	OS              string            `json:"os"`
+	Arch            string            `json:"arch"`
+	Mode            string            `json:"mode"`
+	Listeners       []string          `json:"listeners,omitempty"`
+	TUNActive       bool              `json:"tun_active"`
+	TUNEnabled      bool              `json:"tun_enabled"`
+	TUNError        string            `json:"tun_error,omitempty"`
+	SysProxyActive  bool              `json:"sysproxy_active"`
+	SysProxyEnabled bool              `json:"sysproxy_enabled"`
+	SysProxyError   string            `json:"sysproxy_error,omitempty"`
+	UptimeSeconds   int64             `json:"uptime_seconds"`
+	Checks          []HealthCheckItem `json:"checks,omitempty"`
 }
 
 // RoutesSnapshot describes active routing, SSRF, outbound configuration,
@@ -89,8 +129,11 @@ type RoutesSnapshot struct {
 	Mode            string                            `json:"mode"`
 	DefaultOutbound string                            `json:"default_outbound"`
 	SSRF            trectacore.SSRFConfig             `json:"ssrf"`
-	Routes          []trectacore.RouteConfig          `json:"routes"`
-	Outbounds       []trectacore.OutboundConfig       `json:"outbounds"`
+	Routes            []trectacore.RouteConfig          `json:"routes"`
+	RouteGroups       []trectacore.RouteGroupConfig     `json:"route_groups,omitempty"`
+	RuleProfiles      []trectacore.RuleProfileConfig    `json:"rule_profiles,omitempty"`
+	ActiveRuleProfile string                            `json:"active_rule_profile,omitempty"`
+	Outbounds         []trectacore.OutboundConfig       `json:"outbounds"`
 	GroupStatuses   map[string]pool.PoolStatus        `json:"group_statuses,omitempty"`
 	Subjects        []trectacore.SubjectConfig        `json:"subjects,omitempty"`
 	Diagram         map[string]config.DiagramNodePos  `json:"diagram,omitempty"`
@@ -113,23 +156,30 @@ type Daemon struct {
 	bus         *events.Bus
 	log         *slog.Logger
 	listenAddrs []string
+	adminAddr   string
 	configPath  string
 	envPath     string
 	envExplicit bool
 	vcrStore    corevcr.Store
 	sysMgr      *sysproxy.Manager
+	autoMgr     *autostart.Manager
 
-	mu            sync.Mutex
-	cfg           *trectacore.Config
-	diagram       map[string]config.DiagramNodePos
-	configVer     atomic.Uint64
-	probeVer      atomic.Uint64
-	listeners     []net.Listener
-	tunRunner     *tun.Runner
-	sysProxyOwned bool
-	runCtx        context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	mu               sync.Mutex
+	cfg              *trectacore.Config
+	diagram          map[string]config.DiagramNodePos
+	configVer        atomic.Uint64
+	probeVer         atomic.Uint64
+	listeners        []net.Listener
+	tunRunner        *tun.Runner
+	sysProxyOwned    bool
+	lastSysProxyErr  string
+	lastTUNErr       string
+	lastAutostartErr string
+	shuttingDown     bool
+	startedAt        time.Time
+	runCtx           context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
 
 	probeMu       sync.RWMutex
 	lastProbe     trectacore.ProbeResult
@@ -219,17 +269,25 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: init trectacore: %w", err)
 	}
 
+	autoMgr := opts.AutostartManager
+	if autoMgr == nil {
+		autoMgr = autostart.NewManager()
+	}
+
 	return &Daemon{
 		engine:      eng,
 		bus:         bus,
 		log:         log,
 		listenAddrs: listenAddrs,
+		adminAddr:   strings.TrimSpace(opts.AdminAddr),
 		configPath:  opts.ConfigPath,
 		envPath:     opts.EnvPath,
 		envExplicit: opts.EnvExplicit,
 		vcrStore:    vcrStore,
 		sysMgr:      sysproxy.NewManager(""),
+		autoMgr:     autoMgr,
 		cfg:         cfg,
+		startedAt:   time.Now(),
 		diagram:     config.LoadDiagramLayout(opts.ConfigPath),
 		latencies:   make(map[string]trectacore.ProbeResult),
 		subStatuses: syncSubStatuses(nil, cfg.Subscriptions),
@@ -261,6 +319,37 @@ func cloneDiagram(src map[string]config.DiagramNodePos) map[string]config.Diagra
 	out := make(map[string]config.DiagramNodePos, len(src))
 	for k, v := range src {
 		out[k] = v
+	}
+	return out
+}
+
+func cloneRouteGroups(src []trectacore.RouteGroupConfig) []trectacore.RouteGroupConfig {
+	if src == nil {
+		return nil
+	}
+	out := make([]trectacore.RouteGroupConfig, len(src))
+	for i, g := range src {
+		g.Routes = append([]trectacore.RouteConfig(nil), g.Routes...)
+		out[i] = g
+	}
+	return out
+}
+
+func cloneRuleProfiles(src []trectacore.RuleProfileConfig) []trectacore.RuleProfileConfig {
+	if src == nil {
+		return nil
+	}
+	out := make([]trectacore.RuleProfileConfig, len(src))
+	for i, p := range src {
+		p.EnabledGroups = append([]string(nil), p.EnabledGroups...)
+		if p.GroupOutbounds != nil {
+			m := make(map[string]string, len(p.GroupOutbounds))
+			for k, v := range p.GroupOutbounds {
+				m[k] = v
+			}
+			p.GroupOutbounds = m
+		}
+		out[i] = p
 	}
 	return out
 }
@@ -319,11 +408,14 @@ func (d *Daemon) RoutesInfo() RoutesSnapshot {
 	d.probeMu.RUnlock()
 
 	return RoutesSnapshot{
-		Mode:            d.engine.Mode(),
-		DefaultOutbound: cfg.DefaultOutbound,
-		SSRF:            cfg.SSRF,
-		Routes:          append([]trectacore.RouteConfig(nil), cfg.Routes...),
-		Outbounds:       obs,
+		Mode:              d.engine.Mode(),
+		DefaultOutbound:   cfg.DefaultOutbound,
+		SSRF:              cfg.SSRF,
+		Routes:            append([]trectacore.RouteConfig(nil), cfg.Routes...),
+		RouteGroups:       cloneRouteGroups(cfg.RouteGroups),
+		RuleProfiles:      cloneRuleProfiles(cfg.RuleProfiles),
+		ActiveRuleProfile: cfg.ActiveRuleProfile,
+		Outbounds:         obs,
 		GroupStatuses:   d.engine.GroupStatuses(),
 		Subjects:        append([]trectacore.SubjectConfig(nil), cfg.Subjects...),
 		Diagram:         diagram,
@@ -349,17 +441,25 @@ func (d *Daemon) ToggleSysProxy(enable bool) (bool, error) {
 			bypass = cfg.SysProxy.Bypass
 		}
 		if err := d.sysMgr.Enable(addr, bypass); err != nil {
+			d.mu.Lock()
+			d.lastSysProxyErr = err.Error()
+			d.mu.Unlock()
 			return false, err
 		}
 		d.mu.Lock()
 		d.sysProxyOwned = true
+		d.lastSysProxyErr = ""
 		d.mu.Unlock()
 	} else {
 		if err := d.sysMgr.Restore(); err != nil {
+			d.mu.Lock()
+			d.lastSysProxyErr = err.Error()
+			d.mu.Unlock()
 			return false, err
 		}
 		d.mu.Lock()
 		d.sysProxyOwned = false
+		d.lastSysProxyErr = ""
 		d.mu.Unlock()
 	}
 	d.configVer.Add(1)
@@ -425,11 +525,14 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 	ringSize := cfg.RingBufferSize
 
 	ov := config.RoutesOverride{
-		Mode:            d.engine.Mode(),
-		DefaultOutbound: cfg.DefaultOutbound,
-		SSRF:            &ssrfCopy,
-		Routes:          append([]trectacore.RouteConfig(nil), cfg.Routes...),
-		Outbounds:       append([]trectacore.OutboundConfig(nil), cfg.Outbounds...),
+		Mode:              d.engine.Mode(),
+		DefaultOutbound:   cfg.DefaultOutbound,
+		SSRF:              &ssrfCopy,
+		Routes:            append([]trectacore.RouteConfig(nil), cfg.Routes...),
+		RouteGroups:       cloneRouteGroups(cfg.RouteGroups),
+		RuleProfiles:      cloneRuleProfiles(cfg.RuleProfiles),
+		ActiveRuleProfile: cfg.ActiveRuleProfile,
+		Outbounds:         append([]trectacore.OutboundConfig(nil), cfg.Outbounds...),
 		DNS:             &dnsCopy,
 		MITM:            &mitmCopy,
 		VCR:             &vcrCopy,
@@ -458,6 +561,8 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 	envPath := d.envPath
 	tunActive := d.tunRunner != nil
 	sysOwned := d.sysProxyOwned
+	sysErr := d.lastSysProxyErr
+	tunErr := d.lastTUNErr
 	d.mu.Unlock()
 	if cfg == nil {
 		cfg = trectacore.DefaultConfig()
@@ -479,8 +584,24 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 	sysActive := sysOwned
 	if st, err := d.sysMgr.Status(); err == nil {
 		sysActive = st.Enabled || sysOwned
-	} else if cfg.SysProxy.Enabled {
-		sysActive = true
+	}
+
+	d.mu.Lock()
+	autoErr := d.lastAutostartErr
+	d.mu.Unlock()
+	var autoEnabled bool
+	var autoBackend, autoTarget string
+	if d.autoMgr != nil {
+		if st, err := d.autoMgr.Status(); err == nil {
+			autoEnabled = st.Enabled
+			autoBackend = st.Backend
+			autoTarget = st.Target
+		} else {
+			autoBackend = st.Backend
+			if autoErr == "" && !errors.Is(err, autostart.ErrUnsupported) {
+				autoErr = err.Error()
+			}
+		}
 	}
 
 	sysCopy := cfg.SysProxy
@@ -531,18 +652,66 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 			Enabled: sysCopy.Enabled,
 			Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
 		},
-		LatencyTest:     cfg.LatencyTest,
-		Subscriptions:   append([]trectacore.SubscriptionConfig(nil), cfg.Subscriptions...),
-		SubStatuses:     d.SubStatuses(),
-		ChaosDisabled:   cfg.Chaos.Disabled,
-		ChaosRulesCount: len(cfg.Chaos.Rules),
-		DialTimeout:     cfg.DialTimeout,
-		IdleTimeout:     cfg.IdleTimeout,
-		RingBufferSize:  cfg.RingBufferSize,
-		OutboundNames:   outNames,
-		TUNActive:       tunActive,
-		SysProxyActive:  sysActive,
+		LatencyTest:      cfg.LatencyTest,
+		Subscriptions:    append([]trectacore.SubscriptionConfig(nil), cfg.Subscriptions...),
+		SubStatuses:      d.SubStatuses(),
+		ChaosDisabled:    cfg.Chaos.Disabled,
+		ChaosRulesCount:  len(cfg.Chaos.Rules),
+		DialTimeout:      cfg.DialTimeout,
+		IdleTimeout:      cfg.IdleTimeout,
+		RingBufferSize:   cfg.RingBufferSize,
+		OutboundNames:    outNames,
+		TUNActive:        tunActive,
+		SysProxyActive:   sysActive,
+		TUNError:         tunErr,
+		SysProxyError:    sysErr,
+		AutostartEnabled: autoEnabled,
+		AutostartBackend: autoBackend,
+		AutostartTarget:  autoTarget,
+		AutostartError:   autoErr,
+		AvailableConfigs: config.DiscoverConfigs(cfgPath),
 	}
+}
+
+func (d *Daemon) autostartOptions() autostart.Options {
+	exe, _ := os.Executable()
+	envPath := ""
+	if d.envExplicit {
+		envPath = d.envPath
+	}
+	return autostart.Options{
+		BinaryPath: exe,
+		ConfigPath: d.configPath,
+		EnvPath:    envPath,
+		AdminAddr:  d.adminAddr,
+	}
+}
+
+// ToggleAutostart enables or disables OS autostart for `trecta serve` on Windows/Linux
+// and returns the refreshed SettingsSnapshot.
+func (d *Daemon) ToggleAutostart(enable bool) (SettingsSnapshot, error) {
+	if d.autoMgr == nil {
+		return d.SettingsInfo(), autostart.ErrUnsupported
+	}
+	var err error
+	if enable {
+		err = d.autoMgr.Enable(d.autostartOptions())
+	} else {
+		err = d.autoMgr.Disable()
+	}
+	d.mu.Lock()
+	if err != nil {
+		d.lastAutostartErr = err.Error()
+	} else {
+		d.lastAutostartErr = ""
+	}
+	d.mu.Unlock()
+	d.configVer.Add(1)
+	snap := d.SettingsInfo()
+	if err != nil {
+		return snap, err
+	}
+	return snap, nil
 }
 
 // SetMode normalizes and switches the active routing mode, persists overrides,
@@ -932,7 +1101,80 @@ func (d *Daemon) ApplyRoutesUpdate(patch RoutesSnapshot) error {
 	if patch.Subjects != nil {
 		next.Subjects = append([]trectacore.SubjectConfig(nil), patch.Subjects...)
 	}
+	if patch.RouteGroups != nil {
+		next.RouteGroups = cloneRouteGroups(patch.RouteGroups)
+	} else {
+		next.RouteGroups = cloneRouteGroups(base.RouteGroups)
+	}
+	if patch.RuleProfiles != nil {
+		next.RuleProfiles = cloneRuleProfiles(patch.RuleProfiles)
+	} else {
+		next.RuleProfiles = cloneRuleProfiles(base.RuleProfiles)
+	}
+	if patch.ActiveRuleProfile != "" {
+		next.ActiveRuleProfile = patch.ActiveRuleProfile
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
 
+	return d.ReloadConfig(&next)
+}
+
+// ToggleRuleGroup enables or disables a named RouteGroupConfig (and optionally
+// updates its outbound), validates, and hot-reloads the engine.
+func (d *Daemon) ToggleRuleGroup(groupName string, enabled bool, outbound string) error {
+	d.mu.Lock()
+	base := d.cfg
+	d.mu.Unlock()
+	if base == nil {
+		base = trectacore.DefaultConfig()
+	}
+
+	next := *base
+	next.RouteGroups = cloneRouteGroups(base.RouteGroups)
+	next.RuleProfiles = cloneRuleProfiles(base.RuleProfiles)
+
+	found := false
+	for i := range next.RouteGroups {
+		if next.RouteGroups[i].Name == groupName {
+			next.RouteGroups[i].Enabled = enabled
+			if trimmed := strings.TrimSpace(outbound); trimmed != "" {
+				next.RouteGroups[i].Outbound = trimmed
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("daemon: route group %q not found", groupName)
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	return d.ReloadConfig(&next)
+}
+
+// ActivateRuleProfile applies a named RuleProfileConfig onto a clone of the
+// active configuration, validates, and hot-reloads the engine.
+func (d *Daemon) ActivateRuleProfile(profileName string) error {
+	d.mu.Lock()
+	base := d.cfg
+	d.mu.Unlock()
+	if base == nil {
+		base = trectacore.DefaultConfig()
+	}
+
+	next := *base
+	next.RouteGroups = cloneRouteGroups(base.RouteGroups)
+	next.RuleProfiles = cloneRuleProfiles(base.RuleProfiles)
+
+	if err := next.ApplyRuleProfile(profileName); err != nil {
+		return err
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
 	return d.ReloadConfig(&next)
 }
 
@@ -975,6 +1217,84 @@ func (d *Daemon) ReloadFromFile() error {
 		return d.ReloadConfig(cfg)
 	}
 	return d.ReloadConfig(d.Config())
+}
+
+// ListConfigs returns the active config path and discovered configuration files.
+func (d *Daemon) ListConfigs() (active string, configs []config.ConfigEntry) {
+	d.mu.Lock()
+	active = d.configPath
+	d.mu.Unlock()
+	return active, config.DiscoverConfigs(active)
+}
+
+// SwitchConfig resolves targetPath, loads and validates the target configuration,
+// applies it to the running engine, updates d.configPath on success, and returns
+// the refreshed SettingsSnapshot.
+func (d *Daemon) SwitchConfig(targetPath string) (SettingsSnapshot, error) {
+	targetPath = strings.TrimSpace(targetPath)
+	if targetPath == "" {
+		return SettingsSnapshot{}, errors.New("daemon: empty config path")
+	}
+
+	d.mu.Lock()
+	currentPath := d.configPath
+	explicitEnv := ""
+	if d.envExplicit {
+		explicitEnv = d.envPath
+	}
+	d.mu.Unlock()
+
+	resolvedPath := targetPath
+	if !filepath.IsAbs(resolvedPath) {
+		if _, err := os.Stat(resolvedPath); err != nil {
+			matched := ""
+			for _, entry := range config.DiscoverConfigs(currentPath) {
+				if entry.Name == targetPath || (runtime.GOOS == "windows" && strings.EqualFold(entry.Name, targetPath)) {
+					matched = entry.Path
+					break
+				}
+			}
+			if matched != "" {
+				resolvedPath = matched
+			} else if currentPath != "" {
+				candidate := filepath.Join(filepath.Dir(currentPath), targetPath)
+				if _, err := os.Stat(candidate); err == nil {
+					resolvedPath = candidate
+				}
+			}
+		}
+	}
+
+	if abs, err := filepath.Abs(resolvedPath); err == nil {
+		resolvedPath = abs
+	} else {
+		resolvedPath = filepath.Clean(resolvedPath)
+	}
+
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		return SettingsSnapshot{}, fmt.Errorf("daemon: config %q: %w", resolvedPath, err)
+	}
+	if info.IsDir() {
+		return SettingsSnapshot{}, fmt.Errorf("daemon: config %q is a directory", resolvedPath)
+	}
+
+	if _, _, err := config.LoadDotEnv(explicitEnv, resolvedPath); err != nil {
+		return SettingsSnapshot{}, err
+	}
+	cfg, err := config.Load(resolvedPath)
+	if err != nil {
+		return SettingsSnapshot{}, err
+	}
+	if err := d.ReloadConfig(cfg); err != nil {
+		return SettingsSnapshot{}, err
+	}
+
+	d.mu.Lock()
+	d.configPath = resolvedPath
+	d.mu.Unlock()
+
+	return d.SettingsInfo(), nil
 }
 
 // Addr returns the primary bound proxy listener address after Init succeeds.
@@ -1042,10 +1362,14 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if cfg != nil && cfg.SysProxy.Enabled && len(listeners) > 0 {
 		primary := listeners[0].Addr().String()
 		if err := d.sysMgr.Enable(primary, cfg.SysProxy.Bypass); err != nil {
+			d.mu.Lock()
+			d.lastSysProxyErr = err.Error()
+			d.mu.Unlock()
 			d.log.Warn("failed to enable OS system proxy", "err", err)
 		} else {
 			d.mu.Lock()
 			d.sysProxyOwned = true
+			d.lastSysProxyErr = ""
 			d.mu.Unlock()
 			d.log.Info("OS system proxy enabled", "addr", primary)
 		}
@@ -1053,6 +1377,9 @@ func (d *Daemon) Init(ctx context.Context) error {
 
 	if cfg != nil && cfg.TUN.Enabled {
 		if err := d.startTUN(cfg); err != nil {
+			d.mu.Lock()
+			d.lastTUNErr = err.Error()
+			d.mu.Unlock()
 			return err
 		}
 	}
@@ -1122,14 +1449,21 @@ func (d *Daemon) startTUN(cfg *trectacore.Config) error {
 	}, d.engine)
 	if err != nil {
 		d.engine.SetBypassIfIndex(0)
+		d.mu.Lock()
+		d.lastTUNErr = err.Error()
+		d.mu.Unlock()
 		return fmt.Errorf("daemon: init tun: %w", err)
 	}
 	if err := runner.Start(runCtx); err != nil {
 		d.engine.SetBypassIfIndex(0)
+		d.mu.Lock()
+		d.lastTUNErr = err.Error()
+		d.mu.Unlock()
 		return fmt.Errorf("daemon: start tun: %w", err)
 	}
 	d.mu.Lock()
 	d.tunRunner = runner
+	d.lastTUNErr = ""
 	d.mu.Unlock()
 	d.configVer.Add(1)
 	d.log.Info("TUN interface started", "name", cfg.TUN.Name, "addr", cfg.TUN.Addr, "exclude_cidrs", excludeCIDRs)
@@ -1140,6 +1474,7 @@ func (d *Daemon) stopTUN() error {
 	d.mu.Lock()
 	tunRunner := d.tunRunner
 	d.tunRunner = nil
+	d.lastTUNErr = ""
 	d.mu.Unlock()
 	d.engine.SetBypassIfIndex(0)
 	d.configVer.Add(1)
@@ -1153,6 +1488,7 @@ func (d *Daemon) stopTUN() error {
 // and closes VCR storage.
 func (d *Daemon) Shutdown(ctx context.Context) error {
 	d.mu.Lock()
+	d.shuttingDown = true
 	cancel := d.cancel
 	tunRunner := d.tunRunner
 	d.tunRunner = nil
@@ -1215,16 +1551,151 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 
 // HealthCheck implements flecta lifecycle.Checker.
 func (d *Daemon) HealthCheck(context.Context) error {
-	if d.Addr() == "" {
+	d.mu.Lock()
+	shuttingDown := d.shuttingDown
+	eng := d.engine
+	lnCount := len(d.listeners)
+	d.mu.Unlock()
+	if shuttingDown {
+		return errors.New("daemon: shutting down")
+	}
+	if eng == nil {
+		return errors.New("daemon: proxy engine not initialized")
+	}
+	if lnCount == 0 {
 		return errors.New("daemon: proxy listener not active")
 	}
 	return nil
+}
+
+func (d *Daemon) checkListenersHealth(context.Context) error {
+	if len(d.Addrs()) == 0 {
+		return errors.New("no active proxy listeners")
+	}
+	return nil
+}
+
+func (d *Daemon) checkSysProxyHealth(context.Context) error {
+	d.mu.Lock()
+	cfg := d.cfg
+	owned := d.sysProxyOwned
+	lastErr := d.lastSysProxyErr
+	d.mu.Unlock()
+	if cfg == nil || !cfg.SysProxy.Enabled {
+		return nil
+	}
+	if st, err := d.sysMgr.Status(); err == nil && (st.Enabled || owned) {
+		return nil
+	}
+	if lastErr != "" {
+		return errors.New(lastErr)
+	}
+	return errors.New("system proxy enabled in config but inactive on OS")
+}
+
+func (d *Daemon) checkTUNHealth(context.Context) error {
+	d.mu.Lock()
+	cfg := d.cfg
+	running := d.tunRunner != nil
+	lastErr := d.lastTUNErr
+	d.mu.Unlock()
+	if cfg == nil || !cfg.TUN.Enabled {
+		return nil
+	}
+	if running {
+		return nil
+	}
+	if lastErr != "" {
+		return errors.New(lastErr)
+	}
+	return errors.New("TUN interface enabled in config but not running")
+}
+
+// RegisterHealthChecks registers trecta backend, listener, SysProxy, and TUN checks
+// into a flecta *health.Registry (surfaced in Inspector Health and /readyz).
+func (d *Daemon) RegisterHealthChecks(r *health.Registry) {
+	if d == nil || r == nil {
+		return
+	}
+	r.Add("trecta", d.HealthCheck)
+	r.Add("listeners", d.checkListenersHealth)
+	r.Add("sysproxy", d.checkSysProxyHealth)
+	r.Add("tun", d.checkTUNHealth)
+}
+
+// HealthStatus computes a structured runtime health report for GET /api/v1/health.
+func (d *Daemon) HealthStatus(ctx context.Context) BackendHealthStatus {
+	d.mu.Lock()
+	cfg := d.cfg
+	tunActive := d.tunRunner != nil
+	sysOwned := d.sysProxyOwned
+	sysErr := d.lastSysProxyErr
+	tunErr := d.lastTUNErr
+	startedAt := d.startedAt
+	d.mu.Unlock()
+
+	listeners := d.Addrs()
+	mode := ""
+	if d.engine != nil {
+		mode = d.engine.Mode()
+	}
+	sysEnabled := cfg != nil && cfg.SysProxy.Enabled
+	tunEnabled := cfg != nil && cfg.TUN.Enabled
+	sysActive := sysOwned
+	if st, err := d.sysMgr.Status(); err == nil {
+		sysActive = st.Enabled || sysOwned
+	}
+
+	checks := []HealthCheckItem{
+		toHealthItem("trecta", d.HealthCheck(ctx)),
+		toHealthItem("listeners", d.checkListenersHealth(ctx)),
+		toHealthItem("sysproxy", d.checkSysProxyHealth(ctx)),
+		toHealthItem("tun", d.checkTUNHealth(ctx)),
+	}
+	allOK := true
+	for _, c := range checks {
+		if !c.OK {
+			allOK = false
+			break
+		}
+	}
+	var uptime int64
+	if !startedAt.IsZero() {
+		uptime = max(0, int64(time.Since(startedAt).Seconds()))
+	}
+	return BackendHealthStatus{
+		Healthy:         allOK,
+		PID:             os.Getpid(),
+		OS:              runtime.GOOS,
+		Arch:            runtime.GOARCH,
+		Mode:            mode,
+		Listeners:       listeners,
+		TUNActive:       tunActive,
+		TUNEnabled:      tunEnabled,
+		TUNError:        tunErr,
+		SysProxyActive:  sysActive,
+		SysProxyEnabled: sysEnabled,
+		SysProxyError:   sysErr,
+		UptimeSeconds:   uptime,
+		Checks:          checks,
+	}
+}
+
+func toHealthItem(name string, err error) HealthCheckItem {
+	if err != nil {
+		return HealthCheckItem{Name: name, OK: false, Detail: err.Error()}
+	}
+	return HealthCheckItem{Name: name, OK: true}
 }
 
 // Routes registers the Control API endpoints on the flecta web router.
 func (d *Daemon) Routes(r *web.Router) {
 	r.GET("/api/v1/status", func(context.Context) (trectacore.StatsSnapshot, error) {
 		return d.engine.Snapshot(), nil
+	})
+
+	r.GET("/api/v1/health", func(ctx context.Context) (BackendHealthStatus, error) {
+		return d.HealthStatus(ctx), nil
 	})
 
 	r.GET("/api/v1/routes", func(context.Context) (RoutesSnapshot, error) {
@@ -1248,6 +1719,32 @@ func (d *Daemon) Routes(r *web.Router) {
 
 	r.GET("/api/v1/settings", func(context.Context) (SettingsSnapshot, error) {
 		return d.SettingsInfo(), nil
+	})
+
+	r.GET("/api/v1/configs", func(context.Context) (map[string]any, error) {
+		active, configs := d.ListConfigs()
+		return map[string]any{
+			"active":  active,
+			"configs": configs,
+		}, nil
+	})
+
+	r.POST("/api/v1/configs/switch", func(ctx context.Context) (SettingsSnapshot, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return SettingsSnapshot{}, web.BadRequest("empty body")
+		}
+		var body struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&body); err != nil {
+			return SettingsSnapshot{}, web.BadRequest("invalid json: " + err.Error())
+		}
+		snap, err := d.SwitchConfig(body.Path)
+		if err != nil {
+			return SettingsSnapshot{}, web.BadRequest(err.Error())
+		}
+		return snap, nil
 	})
 
 	r.POST("/api/v1/settings", func(ctx context.Context) (SettingsSnapshot, error) {
@@ -1429,6 +1926,23 @@ func (d *Daemon) Routes(r *web.Router) {
 		}, nil
 	})
 
+	r.POST("/api/v1/autostart", func(ctx context.Context) (SettingsSnapshot, error) {
+		req := web.Request(ctx)
+		var body struct {
+			Enabled bool `json:"enabled"`
+		}
+		if req != nil && req.Body != nil {
+			if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+				return SettingsSnapshot{}, web.BadRequest("invalid json: " + err.Error())
+			}
+		}
+		snap, err := d.ToggleAutostart(body.Enabled)
+		if err != nil {
+			return SettingsSnapshot{}, web.BadRequest(err.Error())
+		}
+		return snap, nil
+	})
+
 	r.GET("/api/v1/stream", func(ctx context.Context) error {
 		ch := d.engine.SubscribeEvents(ctx)
 		return sse.Stream(ctx, func(ctx context.Context, w *sse.Writer) error {
@@ -1596,6 +2110,42 @@ func (d *Daemon) Routes(r *web.Router) {
 			return res, web.BadRequest(err.Error())
 		}
 		return res, nil
+	})
+
+	r.POST("/api/v1/rule-groups/{name}/toggle", func(ctx context.Context) (RoutesSnapshot, error) {
+		name := pathParam(ctx, "name")
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return RoutesSnapshot{}, web.BadRequest("empty body")
+		}
+		var body struct {
+			Enabled  bool   `json:"enabled"`
+			Outbound string `json:"outbound"`
+		}
+		if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+			return RoutesSnapshot{}, web.BadRequest("invalid toggle json: " + err.Error())
+		}
+		if err := d.ToggleRuleGroup(name, body.Enabled, body.Outbound); err != nil {
+			return RoutesSnapshot{}, web.BadRequest(err.Error())
+		}
+		return d.RoutesInfo(), nil
+	})
+
+	r.POST("/api/v1/rule-profiles/activate", func(ctx context.Context) (RoutesSnapshot, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return RoutesSnapshot{}, web.BadRequest("empty body")
+		}
+		var body struct {
+			Profile string `json:"profile"`
+		}
+		if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err != nil {
+			return RoutesSnapshot{}, web.BadRequest("invalid profile json: " + err.Error())
+		}
+		if err := d.ActivateRuleProfile(body.Profile); err != nil {
+			return RoutesSnapshot{}, web.BadRequest(err.Error())
+		}
+		return d.RoutesInfo(), nil
 	})
 
 	r.POST("/api/v1/probe/leak", func(ctx context.Context) (trectacore.LeakCheckResult, error) {

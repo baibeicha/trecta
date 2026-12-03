@@ -8,11 +8,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -23,6 +25,8 @@ import (
 	"github.com/baibeicha/flecta/web"
 	"github.com/baibeicha/flecta/web/health"
 	"github.com/baibeicha/flecta/web/metrics"
+	"github.com/baibeicha/trecta/internal/autostart"
+	"github.com/baibeicha/trecta/internal/builder"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
@@ -80,6 +84,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "tun failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "env":
+		if err := runEnv(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "env failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "autostart":
+		if err := runAutostart(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "autostart failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "exec":
 		if err := runExec(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "exec failed: %v\n", err)
@@ -100,6 +114,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "import failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "sync":
+		if err := runSync(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "sync failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "probe":
 		if err := runProbe(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "probe failed: %v\n", err)
@@ -108,6 +127,16 @@ func main() {
 	case "mode":
 		if err := runMode(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "mode failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "configs":
+		if err := runConfigs(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "configs failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "switch":
+		if err := runSwitch(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "switch failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "version", "-v", "--version":
@@ -130,6 +159,7 @@ type daemonFlags struct {
 	sysProxy   bool
 	tun        bool
 	mitm       bool
+	hidden     bool
 	vcrMode    string
 	vcrDB      string
 	listenSet  bool
@@ -146,6 +176,7 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	sysProxyFlag := fs.Bool("sysproxy", false, "enable OS system proxy on start and restore on exit")
 	tunFlag := fs.Bool("tun", false, "enable TUN virtual network adapter (requires admin/Wintun)")
 	mitmFlag := fs.Bool("mitm", false, "enable MITM TLS inspection")
+	hiddenFlag := fs.Bool("hidden", false, "detach console window on Windows (used by OS autostart)")
 	vcrMode := fs.String("vcr-mode", "", "VCR mode override (off|record|replay|auto)")
 	vcrDB := fs.String("vcr-db", "", "SQLite VCR database path")
 	if err := fs.Parse(args); err != nil {
@@ -160,6 +191,7 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 		sysProxy:   *sysProxyFlag,
 		tun:        *tunFlag,
 		mitm:       *mitmFlag,
+		hidden:     *hiddenFlag,
 		vcrMode:    *vcrMode,
 		vcrDB:      *vcrDB,
 	}
@@ -218,10 +250,15 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 	if flags.adminSet || !hasConfig {
 		opts = append(opts, flecta.Set("flecta.http.addr", flags.adminAddr))
 	}
+	adminOpt := ""
+	if flags.adminSet {
+		adminOpt = flags.adminAddr
+	}
 	opts = append(opts,
 		flecta.Value(daemon.Options{
 			ListenAddr:     listenAddr,
 			ListenOverride: flags.listenSet,
+			AdminAddr:      adminOpt,
 			ConfigPath:     resolvedPath,
 			EnvPath:        envPath,
 			EnvExplicit:    flags.envPath != "",
@@ -233,10 +270,20 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 			VCRDB:          flags.vcrDB,
 		}),
 		flecta.Of(daemon.New),
+		flecta.Of(newDaemonHealthHook),
 	)
 	opts = append(opts, extra...)
 
 	return flecta.New(opts...), nil
+}
+
+type daemonHealthHook struct{}
+
+func newDaemonHealthHook(d *daemon.Daemon, reg *health.Registry) *daemonHealthHook {
+	if d != nil && reg != nil {
+		d.RegisterHealthChecks(reg)
+	}
+	return &daemonHealthHook{}
 }
 
 func runStart(args []string) error {
@@ -264,6 +311,9 @@ func runServe(args []string) error {
 	flags, err := parseDaemonFlags("serve", args)
 	if err != nil {
 		return err
+	}
+	if flags.hidden {
+		detachWindowsConsole()
 	}
 	app, err := buildDaemonApp(flags)
 	if err != nil {
@@ -460,11 +510,23 @@ func runTun(args []string) error {
 		args = args[1:]
 	}
 	fs := flag.NewFlagSet("tun", flag.ContinueOnError)
+	setCap := fs.Bool("setcap", false, "grant cap_net_admin,cap_net_raw+eip on Linux binary (tun install)")
+	rootless := fs.Bool("rootless", true, "configure rootless CAP_NET_ADMIN + systemd-resolved polkit rule on Linux (tun install)")
+	force := fs.Bool("force", false, "overwrite non-symlink /usr/local/bin/trecta (tun install)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	installCfg := linuxTUNInstallConfig{
+		setCap:   *setCap,
+		rootless: *rootless,
+		force:    *force,
+	}
 	switch sub {
 	case "check", "status":
+		if runtime.GOOS == "linux" {
+			printLinuxTUNCheck(tun.Diagnose())
+			return nil
+		}
 		if runtime.GOOS != "windows" {
 			fmt.Printf("TUN backend ready on %s (no external wintun.dll required)\n", runtime.GOOS)
 			return nil
@@ -475,7 +537,14 @@ func runTun(args []string) error {
 		}
 		fmt.Printf("wintun.dll not found locally (will auto-download Wintun %s on `trecta start --tun` or run `trecta tun install-wintun`)\n", tun.WintunVersion)
 		return nil
+	case "install-linux":
+		return installLinuxTUN(installCfg)
+	case "uninstall":
+		return uninstallLinuxTUN()
 	case "install-wintun", "install", "ensure":
+		if runtime.GOOS == "linux" {
+			return installLinuxTUN(installCfg)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		path, err := tun.EnsureWintunDLL(ctx)
@@ -489,8 +558,76 @@ func runTun(args []string) error {
 		fmt.Printf("wintun.dll ready: %s\n", path)
 		return nil
 	default:
-		return fmt.Errorf("unknown tun subcommand %q (expected check|install-wintun)", sub)
+		return fmt.Errorf("unknown tun subcommand %q (expected check|install|uninstall|install-linux|install-wintun)", sub)
 	}
+}
+
+func runEnv(args []string) error {
+	fs := flag.NewFlagSet("env", flag.ContinueOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "proxy listen address for shell exports")
+	off := fs.Bool("off", false, "print unset commands instead of exports")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	script, err := sysproxy.FormatShellEnv(*addr, []string{"<local>"}, *off)
+	if err != nil {
+		return err
+	}
+	fmt.Print(script)
+	return nil
+}
+
+func runAutostart(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: trecta autostart <on|off|status> [--config path] [--env path] [--admin addr]")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet("autostart "+sub, flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config (defaults to auto-discovered if present)")
+	envPath := fs.String("env", "", "path to .env file if explicitly required on startup")
+	adminAddr := fs.String("admin", "", "optional non-default Control API address")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	mgr := autostart.NewManager()
+	switch sub {
+	case "on", "enable":
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			exe = realExe
+		}
+		resolvedCfg, ok := config.ResolvePath(*cfgPath)
+		if !ok {
+			resolvedCfg = ""
+		}
+		if err := mgr.Enable(autostart.Options{
+			BinaryPath: exe,
+			ConfigPath: resolvedCfg,
+			EnvPath:    *envPath,
+			AdminAddr:  *adminAddr,
+		}); err != nil {
+			return err
+		}
+		st, _ := mgr.Status()
+		fmt.Printf("autostart enabled (%s): %s\n", st.Backend, st.Target)
+	case "off", "disable":
+		if err := mgr.Disable(); err != nil {
+			return err
+		}
+		fmt.Println("autostart disabled")
+	case "status":
+		st, err := mgr.Status()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("enabled=%v backend=%q target=%q command=%q\n", st.Enabled, st.Backend, st.Target, st.Command)
+	default:
+		return fmt.Errorf("unknown autostart subcommand %q (expected on|off|status)", sub)
+	}
+	return nil
 }
 
 func runShare(args []string) error {
@@ -758,6 +895,10 @@ func runSub(args []string) error {
 }
 
 func runImport(args []string) error {
+	if shouldDelegateImportToSync(args) {
+		return runSync(stripImportOnlyFlags(args))
+	}
+
 	fs := flag.NewFlagSet("import", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
 	envPath := fs.String("env", "", "path to .env file")
@@ -771,7 +912,18 @@ func runImport(args []string) error {
 	if len(rest) == 0 {
 		return errors.New("usage: trecta import [--name imported] [--save] <url-or-TRECTA-uri>")
 	}
+	if len(rest) > 1 {
+		return runSync(stripImportOnlyFlags(args))
+	}
 	input := strings.TrimSpace(rest[0])
+	if !strings.HasPrefix(strings.ToLower(input), "http://") &&
+		!strings.HasPrefix(strings.ToLower(input), "https://") &&
+		!strings.Contains(input, "://") {
+		if _, err := os.Stat(input); err == nil {
+			return runSync(stripImportOnlyFlags(args))
+		}
+	}
+
 	var raw []byte
 	var err error
 	if strings.HasPrefix(strings.ToLower(input), "http://") || strings.HasPrefix(strings.ToLower(input), "https://") {
@@ -821,6 +973,180 @@ func runImport(args []string) error {
 		return err
 	}
 	fmt.Printf("Saved imported config -> %s\n", config.OverridePath(resolved))
+	return nil
+}
+
+func shouldDelegateImportToSync(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "--check" || a == "-check" || a == "--sync" || a == "-sync":
+			return true
+		case a == "--out" || a == "-out" || strings.HasPrefix(a, "--out=") || strings.HasPrefix(a, "-out="):
+			return true
+		}
+	}
+	return false
+}
+
+func stripImportOnlyFlags(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		switch a {
+		case "--check", "-check", "--sync", "-sync", "--save", "-save":
+			continue
+		default:
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func runSync(args []string) error {
+	return runSyncToWriter(args, os.Stdout)
+}
+
+func runSyncToWriter(args []string, outW io.Writer) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to existing trecta YAML config")
+	envPath := fs.String("env", "", "path to .env file")
+	outPathFlag := fs.String("out", "", "output trecta YAML path (defaults to --config or trecta.yaml)")
+	maxLatency := fs.Duration("max-latency", 1500*time.Millisecond, "maximum allowed probe latency")
+	topN := fs.Int("top", 0, "keep only top N fastest nodes (0 = unlimited)")
+	concurrency := fs.Int("concurrency", 32, "number of concurrent probe workers")
+	timeout := fs.Duration("timeout", 4*time.Second, "per-node probe timeout")
+	testURL := fs.String("test-url", "https://www.gstatic.com/generate_204", "URL used for latency probing")
+	groupBy := fs.String("group-by", "auto", "auto-grouping mode (auto|protocol|source|both)")
+	prefix := fs.String("prefix", "pub:", "name prefix for managed public outbounds")
+	withRules := fs.Bool("with-rules", true, "seed starter route_groups and rule_profiles when empty")
+	recursive := fs.Bool("recursive", false, "recursively walk directory inputs")
+	insecure := fs.Bool("insecure", false, "skip TLS verification when fetching subscription URLs")
+	noCheck := fs.Bool("no-check", false, "skip live latency probing and keep all deduplicated nodes")
+	noBackup := fs.Bool("no-backup", false, "do not create .bak before overwriting YAML")
+	dryRun := fs.Bool("dry-run", false, "run load/dedup/probe/build without writing output file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	inputs := fs.Args()
+	if len(inputs) == 0 {
+		return errors.New("usage: trecta sync [flags] <file|dir|url|uri>...")
+	}
+
+	resolved, hasConfig := config.ResolvePath(*cfgPath)
+	targetPath := strings.TrimSpace(*outPathFlag)
+	if targetPath == "" {
+		if hasConfig {
+			targetPath = resolved
+		} else {
+			targetPath = "trecta.yaml"
+		}
+	}
+
+	var existing *trectacore.Config
+	loadTarget := resolved
+	if loadTarget == "" {
+		if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+			loadTarget = targetPath
+		}
+	}
+	if loadTarget != "" {
+		if _, _, err := config.LoadDotEnv(*envPath, loadTarget); err != nil {
+			return err
+		}
+		if cfg, err := config.Load(loadTarget); err == nil {
+			existing = cfg
+		}
+	}
+
+	ctx := context.Background()
+	cands, reports, err := sub.LoadSources(ctx, inputs, sub.LoadOptions{
+		Recursive: *recursive,
+		Insecure:  *insecure,
+		Timeout:   30 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+
+	deduped, dropped := builder.Deduplicate(cands)
+	summary := builder.ProbeCandidates(ctx, deduped, builder.ProbeOptions{
+		Concurrency: *concurrency,
+		Timeout:     *timeout,
+		TestURL:     *testURL,
+		MaxLatency:  *maxLatency,
+		TopN:        *topN,
+		SkipCheck:   *noCheck,
+	})
+	summary.TotalParsed = len(cands)
+	summary.DedupRemoved = dropped
+
+	buildRes := builder.Build(existing, summary.Kept, builder.GroupOptions{
+		Prefix:         *prefix,
+		GroupBy:        *groupBy,
+		WithRules:      *withRules,
+		DefaultToProxy: true,
+		TestURL:        *testURL,
+	})
+
+	if err := config.MergeAndWriteYAML(targetPath, buildRes, config.MergeOptions{
+		NoBackup: *noBackup,
+		DryRun:   *dryRun,
+	}); err != nil {
+		return err
+	}
+
+	fmt.Fprintln(outW, "Sources:")
+	for _, rep := range reports {
+		if rep.Error != "" {
+			fmt.Fprintf(outW, "  [ERR] %s (%s): %s\n", rep.SourceName, rep.Kind, rep.Error)
+		} else {
+			fmt.Fprintf(outW, "  [OK]  %s (%s): %d parsed\n", rep.SourceName, rep.Kind, rep.Parsed)
+		}
+	}
+
+	fmt.Fprintf(outW, "Summary: Parsed=%d  Deduped=%d  Failed=%d  Slow=%d  Kept=%d",
+		summary.TotalParsed, summary.DedupRemoved, summary.ProbeFailed, summary.SlowRemoved, len(summary.Kept))
+	if summary.TruncatedByTop > 0 {
+		fmt.Fprintf(outW, "  Truncated=%d", summary.TruncatedByTop)
+	}
+	fmt.Fprintln(outW)
+
+	if len(buildRes.PublicNodes) > 0 {
+		limit := len(buildRes.PublicNodes)
+		if limit > 10 {
+			limit = 10
+		}
+		fmt.Fprintf(outW, "Top %d fastest nodes:\n", limit)
+		for i := 0; i < limit; i++ {
+			tc := buildRes.PublicNodes[i]
+			addr := tc.Candidate.Outbound.Addr
+			if addr == "" {
+				addr = tc.Candidate.Outbound.Endpoint
+			}
+			rtt := "skipped"
+			if !*noCheck {
+				rtt = fmt.Sprintf("%d ms", tc.LatencyMS)
+			}
+			fmt.Fprintf(outW, "  %-28s %-10s %-22s %s\n",
+				tc.Candidate.Outbound.Name, tc.Candidate.Outbound.Type, addr, rtt)
+		}
+	}
+
+	if len(buildRes.AutoPoolNames) > 0 {
+		fmt.Fprintf(outW, "Groups built: %s\n", strings.Join(buildRes.AutoPoolNames, ", "))
+	}
+	if buildRes.SeededRules {
+		fmt.Fprintf(outW, "Route groups seeded: %d (active profile: %s)\n",
+			len(buildRes.RouteGroups), buildRes.ActiveRuleProfile)
+	}
+
+	statusNote := ""
+	if *dryRun {
+		statusNote = " [dry-run]"
+	} else if *noBackup {
+		statusNote = " [no-backup]"
+	}
+	fmt.Fprintf(outW, "Output: %s%s\n", targetPath, statusNote)
 	return nil
 }
 
@@ -967,6 +1293,135 @@ func runMode(args []string) error {
 	return nil
 }
 
+func normalizeControlURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		u = "http://127.0.0.1:9091"
+	}
+	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		u = "http://" + u
+	}
+	return strings.TrimRight(u, "/")
+}
+
+func runConfigs(args []string) error {
+	fs := flag.NewFlagSet("configs", flag.ContinueOnError)
+	controlURL := fs.String("control", "http://127.0.0.1:9091", "trecta Control API URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	baseURL := normalizeControlURL(*controlURL)
+	cli := &http.Client{Timeout: 2 * time.Second}
+	resp, err := cli.Get(baseURL + "/api/v1/configs")
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			var payload struct {
+				Active  string               `json:"active"`
+				Configs []config.ConfigEntry `json:"configs"`
+			}
+			if decErr := json.NewDecoder(resp.Body).Decode(&payload); decErr != nil {
+				return fmt.Errorf("decode /api/v1/configs: %w", decErr)
+			}
+			printConfigList(payload.Configs, false)
+			return nil
+		}
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("GET /api/v1/configs returned %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	resolved, _ := config.ResolvePath("")
+	entries := config.DiscoverConfigs(resolved)
+	printConfigList(entries, true)
+	return nil
+}
+
+func printConfigList(entries []config.ConfigEntry, offline bool) {
+	if offline {
+		fmt.Println("Discovered configs (offline):")
+	} else {
+		fmt.Println("Discovered configs:")
+	}
+	if len(entries) == 0 {
+		fmt.Println("  (none)")
+		return
+	}
+	for _, entry := range entries {
+		mark := " "
+		if entry.Active {
+			mark = "*"
+		}
+		fmt.Printf("%s %-24s %s\n", mark, entry.Name, entry.Path)
+	}
+}
+
+func runSwitch(args []string) error {
+	fs := flag.NewFlagSet("switch", flag.ContinueOnError)
+	controlURL := fs.String("control", "http://127.0.0.1:9091", "trecta Control API URL")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" {
+		return fmt.Errorf("usage: trecta switch [--control http://127.0.0.1:9091] <config.yaml>")
+	}
+	target := strings.TrimSpace(rest[0])
+
+	baseURL := normalizeControlURL(*controlURL)
+	reqBody, err := json.Marshal(map[string]string{"path": target})
+	if err != nil {
+		return err
+	}
+	cli := &http.Client{Timeout: 5 * time.Second}
+	resp, err := cli.Post(baseURL+"/api/v1/configs/switch", "application/json", strings.NewReader(string(reqBody)))
+	if err != nil {
+		return fmt.Errorf("connect %s: %w", baseURL, err)
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 400 {
+		var errResp struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(bodyBytes, &errResp) == nil && errResp.Error != "" {
+			return errors.New(errResp.Error)
+		}
+		return fmt.Errorf("POST /api/v1/configs/switch returned %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+
+	var snap daemon.SettingsSnapshot
+	if err := json.Unmarshal(bodyBytes, &snap); err != nil {
+		return fmt.Errorf("decode response: %w", err)
+	}
+
+	outboundCount := len(snap.OutboundNames)
+	routeCount := 0
+	if routesResp, rErr := cli.Get(baseURL + "/api/v1/routes"); rErr == nil {
+		defer routesResp.Body.Close()
+		if routesResp.StatusCode == http.StatusOK {
+			var rSnap daemon.RoutesSnapshot
+			if json.NewDecoder(routesResp.Body).Decode(&rSnap) == nil {
+				routeCount = len(rSnap.Routes)
+				if outboundCount == 0 {
+					outboundCount = len(rSnap.Outbounds)
+				}
+			}
+		}
+	}
+
+	fmt.Printf("Switched config -> %s\n", snap.ConfigPath)
+	fmt.Printf("  Mode:            %s\n", snap.Mode)
+	fmt.Printf("  DefaultOutbound: %s\n", snap.DefaultOutbound)
+	fmt.Printf("  Outbounds:       %d\n", outboundCount)
+	fmt.Printf("  Routes:          %d\n", routeCount)
+	return nil
+}
+
 func printUsage() {
 	fmt.Print(`trecta - modular proxy daemon, TUI & egress gateway
 
@@ -977,15 +1432,20 @@ Commands:
   start       Start proxy daemon, Control API, and interactive GoatUI dashboard
   serve       Start headless proxy listener and flecta Control API
   tui         Launch standalone GoatUI monitor connected to Control API
-  sysproxy    Manage OS system proxy (on|off|status)
+  sysproxy    Manage OS system proxy (on|off|status) on Windows and Linux (GNOME/KDE)
+  autostart   Manage login autostart for trecta serve (on|off|status) on Windows and Linux
+  env         Print shell proxy exports (eval $(trecta env) or eval $(trecta env --off))
   ca          Manage local MITM Root CA (init|install|path)
-  tun         Inspect or install Windows Wintun DLL (check|install-wintun)
+  tun         Inspect or set up TUN backend (check|install|uninstall|install-wintun)
   exec        Run a command through trecta with VCR record/replay
   share       Generate PAC script, outbound share URIs, full config QR, and table QR
   sub         Manage proxy URL subscriptions (list|add|update|remove)
-  import      Import proxy config/URI/subscription from URL or TRECTA://C1 URI
+  import      Import proxy config/URI/subscription (or delegate to sync with --check/--out/paths)
+  sync        Load, deduplicate, probe, group, and merge proxy sources into trecta.yaml
   probe       Measure proxy latency, exit IP, group benchmarks (--group), or leaks (--leak)
   mode        Get or set global routing mode (rule|global|direct)
+  configs     List discovered configuration files (* = active)
+  switch      Hot-switch the running daemon to another config file
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 
