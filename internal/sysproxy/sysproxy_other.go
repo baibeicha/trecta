@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package sysproxy
 
@@ -6,6 +6,10 @@ type unsupportedRegistryStore struct{}
 
 func newOSRegistryStore() registryStore {
 	return &unsupportedRegistryStore{}
+}
+
+func newOSProxyBackend(string) osProxyBackend {
+	return nil
 }
 
 func (u *unsupportedRegistryStore) GetDWORD(string) (uint32, bool, error) {

@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	internetSettingsPath           = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-	internetOptionRefresh          = 37
-	internetOptionSettingsChanged  = 39
+	internetSettingsPath          = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	internetOptionRefresh         = 37
+	internetOptionSettingsChanged = 39
 )
 
 var (
@@ -24,6 +24,10 @@ type windowsRegistryStore struct{}
 
 func newOSRegistryStore() registryStore {
 	return &windowsRegistryStore{}
+}
+
+func newOSProxyBackend(string) osProxyBackend {
+	return nil
 }
 
 func (w *windowsRegistryStore) openKey(access uint32) (registry.Key, error) {

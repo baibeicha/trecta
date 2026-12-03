@@ -15,15 +15,23 @@ const (
 	regProxyOverride = "ProxyOverride"
 )
 
-// ErrUnsupported is returned on non-Windows platforms where Windows Internet Settings
-// registry configuration is not available.
-var ErrUnsupported = errors.New("system proxy is only supported on Windows")
+// ErrUnsupported is returned on platforms where OS-level system proxy
+// automation is not implemented.
+var ErrUnsupported = errors.New("system proxy is only supported on Windows and Linux (GNOME/KDE)")
 
-// Status describes the current Windows Internet Settings proxy state.
+// Status describes the current OS system proxy state.
 type Status struct {
 	Enabled  bool
 	Server   string
 	Override string
+	Backend  string
+}
+
+type osProxyBackend interface {
+	Enable(proxyAddr string, bypass []string) error
+	Restore() error
+	Disable() error
+	Status() (Status, error)
 }
 
 type registryStore interface {
@@ -44,14 +52,22 @@ type backupState struct {
 	ProxyOverride string `json:"proxy_override"`
 }
 
-// Manager manages Windows per-user (HKCU) system proxy settings with JSON backup/restore.
+// Manager manages OS system proxy settings with JSON backup/restore.
 type Manager struct {
 	BackupPath string
 	store      registryStore
+	backend    osProxyBackend
 }
 
-// NewManager creates a Manager using the OS registry store and the given JSON backup path.
+// NewManager creates a Manager using the platform's OS system proxy backend and
+// the given JSON backup path.
 func NewManager(backupPath string) *Manager {
+	if b := newOSProxyBackend(backupPath); b != nil {
+		return &Manager{
+			BackupPath: backupPath,
+			backend:    b,
+		}
+	}
 	return &Manager{
 		BackupPath: backupPath,
 		store:      newOSRegistryStore(),
@@ -69,6 +85,9 @@ func newManagerWithStore(backupPath string, store registryStore) *Manager {
 // configures ProxyEnable=1, ProxyServer=proxyAddr, ProxyOverride=join(bypass, ";"),
 // and notifies WinINET of the change.
 func (m *Manager) Enable(proxyAddr string, bypass []string) error {
+	if m.backend != nil {
+		return m.backend.Enable(proxyAddr, bypass)
+	}
 	if strings.TrimSpace(proxyAddr) == "" {
 		return errors.New("sysproxy: proxyAddr must not be empty")
 	}
@@ -95,6 +114,9 @@ func (m *Manager) Enable(proxyAddr string, bypass []string) error {
 // Restore restores original registry values from BackupPath and removes the backup file.
 // If no backup file exists, it disables the proxy.
 func (m *Manager) Restore() error {
+	if m.backend != nil {
+		return m.backend.Restore()
+	}
 	if m.BackupPath == "" {
 		return m.Disable()
 	}
@@ -154,6 +176,9 @@ func (m *Manager) Restore() error {
 
 // Disable sets ProxyEnable=0 and notifies WinINET.
 func (m *Manager) Disable() error {
+	if m.backend != nil {
+		return m.backend.Disable()
+	}
 	if err := m.store.SetDWORD(regProxyEnable, 0); err != nil {
 		return fmt.Errorf("sysproxy: disable %s: %w", regProxyEnable, err)
 	}
@@ -165,6 +190,9 @@ func (m *Manager) Disable() error {
 
 // Status reads the current proxy settings from the registry.
 func (m *Manager) Status() (Status, error) {
+	if m.backend != nil {
+		return m.backend.Status()
+	}
 	enableVal, hasEnable, err := m.store.GetDWORD(regProxyEnable)
 	if err != nil {
 		return Status{}, fmt.Errorf("sysproxy: read %s: %w", regProxyEnable, err)
@@ -181,6 +209,7 @@ func (m *Manager) Status() (Status, error) {
 		Enabled:  hasEnable && enableVal != 0,
 		Server:   serverVal,
 		Override: overrideVal,
+		Backend:  "wininet",
 	}, nil
 }
 
