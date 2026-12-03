@@ -15,9 +15,10 @@ import (
 
 // MergeOptions controls how MergeAndWriteYAML updates or creates a trecta YAML file.
 type MergeOptions struct {
-	Fresh    bool
-	NoBackup bool
-	DryRun   bool
+	SourcePath string // Optional base YAML path to read AST from when writing to a different targetPath
+	Fresh      bool
+	NoBackup   bool
+	DryRun     bool
 }
 
 // MergeAndWriteYAML merges result into targetPath using a yaml.Node AST so
@@ -73,19 +74,31 @@ func RenderMergedYAML(targetPath string, result *builder.BuildResult, opts Merge
 		return nil, false, errors.New("config: nil build result")
 	}
 
-	if !opts.Fresh && targetPath != "" {
-		raw, readErr := os.ReadFile(targetPath)
-		if readErr == nil {
-			merged, mergeErr := mergeExistingYAMLBytes(raw, result)
-			return merged, true, mergeErr
+	if targetPath != "" {
+		if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+			existed = true
 		}
-		if !os.IsNotExist(readErr) {
-			return nil, false, fmt.Errorf("config: read %q: %w", targetPath, readErr)
+	}
+
+	if !opts.Fresh {
+		sourcePath := strings.TrimSpace(opts.SourcePath)
+		if sourcePath == "" {
+			sourcePath = targetPath
+		}
+		if sourcePath != "" {
+			raw, readErr := os.ReadFile(sourcePath)
+			if readErr == nil {
+				merged, mergeErr := mergeExistingYAMLBytes(raw, result)
+				return merged, existed, mergeErr
+			}
+			if !os.IsNotExist(readErr) {
+				return nil, existed, fmt.Errorf("config: read %q: %w", sourcePath, readErr)
+			}
 		}
 	}
 
 	freshBytes, err := renderFreshYAML(result)
-	return freshBytes, false, err
+	return freshBytes, existed, err
 }
 
 func mergeExistingYAMLBytes(raw []byte, result *builder.BuildResult) ([]byte, error) {

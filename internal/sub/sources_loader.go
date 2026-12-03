@@ -390,7 +390,7 @@ func sourceNameFromURL(rawURL string) string {
 	if err != nil {
 		return "url"
 	}
-	host := u.Hostname()
+	host := strings.ToLower(u.Hostname())
 	base := ""
 	if p := strings.Trim(u.Path, "/"); p != "" {
 		seg := filepath.Base(p)
@@ -398,6 +398,9 @@ func sourceNameFromURL(rawURL string) string {
 		if seg != "" && seg != "." && seg != "/" {
 			base = seg
 		}
+	}
+	if base != "" && (host == "raw.githubusercontent.com" || host == "gist.githubusercontent.com" || host == "cdn.jsdelivr.net") {
+		return sanitizeSourceName(base)
 	}
 	if base != "" && host != "" {
 		return sanitizeSourceName(host + "-" + base)

@@ -1032,10 +1032,27 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 		return errors.New("usage: trecta sync [flags] <file|dir|url|uri>...")
 	}
 
-	resolved, hasConfig := config.ResolvePath(*cfgPath)
-	targetPath := strings.TrimSpace(*outPathFlag)
-	if targetPath == "" {
+	explicitCfg := strings.TrimSpace(*cfgPath)
+	outTarget := strings.TrimSpace(*outPathFlag)
+
+	var targetPath string
+	var loadTarget string
+	switch {
+	case explicitCfg != "":
+		loadTarget = explicitCfg
+		targetPath = outTarget
+		if targetPath == "" {
+			targetPath = explicitCfg
+		}
+	case outTarget != "":
+		targetPath = outTarget
+		if info, statErr := os.Stat(outTarget); statErr == nil && !info.IsDir() {
+			loadTarget = outTarget
+		}
+	default:
+		resolved, hasConfig := config.ResolvePath("")
 		if hasConfig {
+			loadTarget = resolved
 			targetPath = resolved
 		} else {
 			targetPath = "trecta.yaml"
@@ -1043,19 +1060,15 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	}
 
 	var existing *trectacore.Config
-	loadTarget := resolved
-	if loadTarget == "" {
-		if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
-			loadTarget = targetPath
-		}
-	}
 	if loadTarget != "" {
 		if _, _, err := config.LoadDotEnv(*envPath, loadTarget); err != nil {
 			return err
 		}
-		if cfg, err := config.Load(loadTarget); err == nil {
-			existing = cfg
+		cfg, err := config.Load(loadTarget)
+		if err != nil {
+			return fmt.Errorf("load base config %q: %w", loadTarget, err)
 		}
+		existing = cfg
 	}
 
 	ctx := context.Background()
@@ -1089,8 +1102,9 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	})
 
 	if err := config.MergeAndWriteYAML(targetPath, buildRes, config.MergeOptions{
-		NoBackup: *noBackup,
-		DryRun:   *dryRun,
+		SourcePath: loadTarget,
+		NoBackup:   *noBackup,
+		DryRun:     *dryRun,
 	}); err != nil {
 		return err
 	}

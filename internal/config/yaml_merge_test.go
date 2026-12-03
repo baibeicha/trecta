@@ -194,3 +194,80 @@ func TestMergeAndWriteYAMLFreshStandalone(t *testing.T) {
 		t.Fatalf("expected seeded route groups, got %d", len(cfg.RouteGroups))
 	}
 }
+
+func TestMergeAndWriteYAMLFromSourcePathToNewOut(t *testing.T) {
+	t.Setenv("MY_HTTP_ADDR", "127.0.0.1:8888")
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "base.yaml")
+	outPath := filepath.Join(dir, "out.yaml")
+
+	baseYAML := `trecta:
+  version: 1
+  listeners:
+    - name: mixed-v4
+      type: mixed
+      listen: 127.0.0.1:8080
+  dns:
+    default_upstreams:
+      - udp://1.1.1.1:53
+  ssrf:
+    deny_private_networks: true
+  outbounds:
+    - name: direct
+      type: direct
+    - name: my-http
+      type: http
+      addr: "${MY_HTTP_ADDR}"
+    - name: my-pool
+      type: pool
+      pool:
+        strategy: least-latency
+        members: [my-http]
+  default_outbound: my-http
+flecta:
+  http:
+    addr: 127.0.0.1:9091
+`
+	if err := os.WriteFile(basePath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseCfg, err := Load(basePath)
+	if err != nil {
+		t.Fatalf("Load base failed: %v", err)
+	}
+
+	res := builder.Build(baseCfg, []builder.TestedCandidate{
+		{
+			Candidate: sub.LoadedCandidate{
+				SourceName: "ru_white_part1",
+				Tag:        "node1",
+				Outbound: trectacore.OutboundConfig{
+					Name: "node1",
+					Type: "socks5",
+					Addr: "198.51.100.2:1080",
+				},
+			},
+			LatencyMS: 35,
+		},
+	}, builder.GroupOptions{WithRules: true, DefaultToProxy: true})
+
+	if err := MergeAndWriteYAML(outPath, res, MergeOptions{SourcePath: basePath}); err != nil {
+		t.Fatalf("MergeAndWriteYAML failed: %v", err)
+	}
+
+	rawOut, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawOut), "${MY_HTTP_ADDR}") || !strings.Contains(string(rawOut), "my-pool") || !strings.Contains(string(rawOut), "mixed-v4") {
+		t.Fatalf("expected out.yaml to preserve base config sections & env placeholders:\n%s", string(rawOut))
+	}
+
+	loadedOut, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load derived out.yaml failed: %v", err)
+	}
+	if loadedOut.DefaultOutbound != "Proxy" {
+		t.Fatalf("expected DefaultOutbound=Proxy, got %q", loadedOut.DefaultOutbound)
+	}
+}
