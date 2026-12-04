@@ -389,6 +389,7 @@ func NewRemoteSource(controlURL string) *RemoteSource {
 		controlURL = "http://127.0.0.1:9091"
 	}
 	tr := &http.Transport{
+		Proxy:               nil,
 		MaxIdleConns:        8,
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     30 * time.Second,
@@ -396,7 +397,7 @@ func NewRemoteSource(controlURL string) *RemoteSource {
 	return &RemoteSource{
 		controlURL: strings.TrimRight(controlURL, "/"),
 		client:     &http.Client{Timeout: 1500 * time.Millisecond, Transport: tr},
-		streamCli:  &http.Client{},
+		streamCli:  &http.Client{Transport: &http.Transport{Proxy: nil}},
 	}
 }
 

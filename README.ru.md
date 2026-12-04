@@ -30,6 +30,9 @@ trecta validate --config trecta.yaml
 # 2. Запуск прокси-демона, Control API и TUI-дашборда GoatUI в одном процессе
 trecta start --config trecta.yaml
 
+# 2b. Либо запуск демона в фоне + открытие TUI (при закрытии TUI или консоли демон продолжит работу)
+trecta start -d --config trecta.yaml
+
 # 3. Либо headless-демон + Control API и отдельное подключение TUI
 trecta serve --config trecta.yaml --listen 127.0.0.1:8080 --admin 127.0.0.1:9091
 trecta tui --admin http://127.0.0.1:9091
@@ -61,8 +64,8 @@ trecta share --config trecta.yaml --pac
 - `--mitm`: включить MITM TLS-инспекцию
 - `--vcr-mode <off|record|replay|auto>` и `--vcr-db <path>`: режим VCR-записи/воспроизведения трафика
 - `--allow-local`: разрешить проксирование на `127.0.0.1/32` (только для разработки)
-- `-d` / `--daemon` (только `serve`): отсоединить процесс от консоли (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` на Windows, `Setsid` + игнорирование `SIGHUP` на Linux), чтобы закрытие терминала не останавливало демон
-- `--pid-file <path>` и `--log-file <path>` (`serve -d` / `stop` / `status`): явные пути PID-файла и лога (по умолчанию в пользовательском каталоге кэша `trecta/`)
+- `-d` / `--daemon` (`start` и `serve`): запустить бэкенд в фоне (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` на Windows, `Setsid` + игнорирование `SIGHUP` на Linux), чтобы закрытие терминала не останавливало демон; `start -d` сразу открывает GoatUI (либо переподключается к уже запущенному демону)
+- `--pid-file <path>` и `--log-file <path>` (`start -d` / `serve -d` / `stop` / `status` / `tui`): явные пути PID-файла и лога (по умолчанию в пользовательском каталоге кэша `trecta/`)
 - `--hidden`: отсоединить консольное окно в Windows / игнорировать `SIGHUP` в Unix (используется автозапуском ОС)
 
 ## Удалённый `--config` по URL, `.env` и перезагрузка (`Reload`)

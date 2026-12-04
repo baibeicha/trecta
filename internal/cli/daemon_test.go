@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	fgui "github.com/baibeicha/flecta/goatui"
 )
 
 func TestMain(m *testing.M) {
@@ -199,3 +201,94 @@ func TestServeDaemonDetachStatusAndStop(t *testing.T) {
 	// Keep unused http reference clean if needed.
 	_ = http.StatusOK
 }
+
+func TestStartDaemonLaunchReattachAndTUIAutoDiscovery(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	t.Setenv(envRunDir, runDir)
+	t.Setenv("TRECTA_GEO_DIR", filepath.Join(tmp, "geo"))
+	t.Setenv("TRECTA_TEST_CLI", "1")
+
+	cfgPath := filepath.Join(tmp, "trecta.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`trecta:
+  version: 1
+  mode: rule
+  default_outbound: direct
+  outbounds:
+    - name: direct
+      type: direct
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pidPath := filepath.Join(runDir, "trecta.pid")
+	logPath := filepath.Join(runDir, "trecta.log")
+
+	origLaunch := launchTUI
+	defer func() { launchTUI = origLaunch }()
+
+	var seenURLs []string
+	launchTUI = func(controlURL string, opts ...fgui.Option) error {
+		seenURLs = append(seenURLs, controlURL)
+		return nil
+	}
+
+	// 1. `trecta start -d` starts detached daemon and opens TUI against live Control API.
+	if err := runStart([]string{
+		"-d",
+		"--config", cfgPath,
+		"--listen", "127.0.0.1:0",
+		"--admin", "127.0.0.1:0",
+		"--pid-file", pidPath,
+		"--log-file", logPath,
+	}); err != nil {
+		t.Fatalf("runStart -d failed: %v", err)
+	}
+
+	st, exists, err := readPIDState(pidPath)
+	if err != nil || !exists || st.PID <= 0 {
+		t.Fatalf("expected PID state after start -d, got exists=%v err=%v st=%+v", exists, err, st)
+	}
+	defer func() {
+		if st.PID > 0 && isProcessAlive(st.PID) {
+			_ = signalProcessTerminate(st.PID)
+		}
+	}()
+
+	if len(seenURLs) != 1 || seenURLs[0] != controlBaseURL(st.Admin) {
+		t.Fatalf("launchTUI got %v, want [%q]", seenURLs, controlBaseURL(st.Admin))
+	}
+	if !isProcessAlive(st.PID) {
+		t.Fatalf("daemon pid %d exited when TUI returned", st.PID)
+	}
+
+	// 2. Running `trecta start -d` again while alive attaches TUI cleanly to the same PID/admin.
+	if err := runStart([]string{
+		"-d",
+		"--config", cfgPath,
+		"--pid-file", pidPath,
+		"--log-file", logPath,
+	}); err != nil {
+		t.Fatalf("second runStart -d failed: %v", err)
+	}
+	if len(seenURLs) != 2 || seenURLs[1] != seenURLs[0] {
+		t.Fatalf("expected reattach to %q, got %v", seenURLs[0], seenURLs)
+	}
+
+	// 3. `trecta tui` without --admin auto-discovers Control API from PID state.
+	if err := runTUI(nil); err != nil {
+		t.Fatalf("runTUI auto-discovery failed: %v", err)
+	}
+	if len(seenURLs) != 3 || seenURLs[2] != seenURLs[0] {
+		t.Fatalf("expected runTUI to discover %q, got %v", seenURLs[0], seenURLs)
+	}
+
+	// 4. `trecta stop` shuts down the detached daemon cleanly.
+	if err := runStop([]string{"--pid-file", pidPath, "--timeout", "8s"}); err != nil {
+		t.Fatalf("runStop: %v", err)
+	}
+	if isProcessAlive(st.PID) {
+		t.Fatalf("expected daemon pid %d stopped", st.PID)
+	}
+}
+

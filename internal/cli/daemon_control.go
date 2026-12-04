@@ -287,34 +287,81 @@ func readTailLines(path string, maxLines int) string {
 }
 
 func spawnDetachedServe(rawArgs []string, flags daemonFlags) error {
-	pidPath, logPath, err := resolveDaemonPaths(flags.pidFile, flags.logFile)
+	st, _, err := ensureDetachedDaemon(rawArgs, flags, false)
 	if err != nil {
 		return err
+	}
+	printDaemonStarted(st)
+	return nil
+}
+
+func printDaemonStarted(st daemonPIDState) {
+	fmt.Println("trecta daemon started")
+	fmt.Printf("  PID:      %d\n", st.PID)
+	if len(st.Listen) > 0 {
+		fmt.Printf("  Listen:   %s\n", strings.Join(st.Listen, ", "))
+	}
+	if st.Admin != "" {
+		fmt.Printf("  Admin:    %s\n", controlBaseURL(st.Admin))
+	}
+	if st.Config != "" {
+		fmt.Printf("  Config:   %s\n", st.Config)
+	}
+	if st.Log != "" {
+		fmt.Printf("  Log:      %s\n", st.Log)
+	}
+	if st.PIDFile != "" {
+		fmt.Printf("  PIDFile:  %s\n", st.PIDFile)
+	}
+}
+
+func ensureDetachedDaemon(rawArgs []string, flags daemonFlags, reuseIfRunning bool) (daemonPIDState, bool, error) {
+	pidPath, logPath, err := resolveDaemonPaths(flags.pidFile, flags.logFile)
+	if err != nil {
+		return daemonPIDState{}, false, err
 	}
 
 	if existing, exists, readErr := readPIDState(pidPath); exists && readErr == nil && existing.PID > 0 {
 		if isProcessAlive(existing.PID) {
 			if existing.Admin == "" {
-				return fmt.Errorf("trecta daemon already running (pid=%d, pid_file=%s); stop it with 'trecta stop'", existing.PID, pidPath)
+				if reuseIfRunning {
+					return existing, true, nil
+				}
+				return daemonPIDState{}, false, fmt.Errorf("trecta daemon already running (pid=%d, pid_file=%s); stop it with 'trecta stop'", existing.PID, pidPath)
 			}
 			if _, ok := probeControlHealth(existing.Admin, 600*time.Millisecond); ok {
-				return fmt.Errorf("trecta daemon already running (pid=%d, admin=%s); stop it with 'trecta stop'", existing.PID, controlBaseURL(existing.Admin))
+				if reuseIfRunning {
+					return existing, true, nil
+				}
+				return daemonPIDState{}, false, fmt.Errorf("trecta daemon already running (pid=%d, admin=%s); stop it with 'trecta stop'", existing.PID, controlBaseURL(existing.Admin))
 			}
 		}
 		_ = os.Remove(pidPath)
+	} else if reuseIfRunning {
+		probeAddr := "127.0.0.1:9091"
+		if flags.adminSet && strings.TrimSpace(flags.adminAddr) != "" {
+			probeAddr = flags.adminAddr
+		}
+		if hs, ok := probeControlHealth(probeAddr, 500*time.Millisecond); ok && hs.PID > 0 {
+			return daemonPIDState{
+				PID:    hs.PID,
+				Admin:  probeAddr,
+				Listen: append([]string(nil), hs.Listeners...),
+			}, true, nil
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return fmt.Errorf("create log dir: %w", err)
+		return daemonPIDState{}, false, fmt.Errorf("create log dir: %w", err)
 	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return fmt.Errorf("open log file %q: %w", logPath, err)
+		return daemonPIDState{}, false, fmt.Errorf("open log file %q: %w", logPath, err)
 	}
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("open %s: %w", os.DevNull, err)
+		return daemonPIDState{}, false, fmt.Errorf("open %s: %w", os.DevNull, err)
 	}
 
 	readyPath := filepath.Join(os.TempDir(), fmt.Sprintf("trecta-ready-%d-%s.json", os.Getpid(), randomHexToken(6)))
@@ -325,7 +372,7 @@ func spawnDetachedServe(rawArgs []string, flags daemonFlags) error {
 	if err != nil {
 		_ = logFile.Close()
 		_ = devNull.Close()
-		return fmt.Errorf("locate executable: %w", err)
+		return daemonPIDState{}, false, fmt.Errorf("locate executable: %w", err)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -355,7 +402,7 @@ func spawnDetachedServe(rawArgs []string, flags daemonFlags) error {
 	_ = logFile.Close()
 	_ = devNull.Close()
 	if err != nil {
-		return fmt.Errorf("start background trecta serve: %w", err)
+		return daemonPIDState{}, false, fmt.Errorf("start background trecta serve: %w", err)
 	}
 
 	waitCh := make(chan error, 1)
@@ -387,47 +434,58 @@ func spawnDetachedServe(rawArgs []string, flags daemonFlags) error {
 				if msg == "" {
 					msg = "background daemon failed to start"
 				}
-				return errors.New(msg)
+				return daemonPIDState{}, false, errors.New(msg)
 			}
-			st := sig.State
-			if st == nil {
-				st = &daemonPIDState{PID: cmd.Process.Pid, Log: logPath, PIDFile: pidPath}
+			var st daemonPIDState
+			if sig.State != nil {
+				st = *sig.State
+			} else {
+				st = daemonPIDState{PID: cmd.Process.Pid, Log: logPath, PIDFile: pidPath}
 			}
-			fmt.Println("trecta daemon started")
-			fmt.Printf("  PID:      %d\n", st.PID)
-			if len(st.Listen) > 0 {
-				fmt.Printf("  Listen:   %s\n", strings.Join(st.Listen, ", "))
+			if st.Log == "" {
+				st.Log = logPath
 			}
-			if st.Admin != "" {
-				fmt.Printf("  Admin:    %s\n", controlBaseURL(st.Admin))
+			if st.PIDFile == "" {
+				st.PIDFile = pidPath
 			}
-			if st.Config != "" {
-				fmt.Printf("  Config:   %s\n", st.Config)
-			}
-			fmt.Printf("  Log:      %s\n", logPath)
-			fmt.Printf("  PIDFile:  %s\n", pidPath)
-			return nil
+			return st, false, nil
 		}
 
 		select {
 		case waitErr := <-waitCh:
 			if sig, ready := checkReady(); ready && !sig.OK && sig.Error != "" {
-				return fmt.Errorf("%s (log: %s)", sig.Error, logPath)
+				return daemonPIDState{}, false, fmt.Errorf("%s (log: %s)", sig.Error, logPath)
 			}
 			tail := readTailLines(logPath, 8)
 			if tail != "" {
-				return fmt.Errorf("background daemon exited prematurely (%v); log (%s):\n%s", waitErr, logPath, tail)
+				return daemonPIDState{}, false, fmt.Errorf("background daemon exited prematurely (%v); log (%s):\n%s", waitErr, logPath, tail)
 			}
-			return fmt.Errorf("background daemon exited prematurely (%v); see log: %s", waitErr, logPath)
+			return daemonPIDState{}, false, fmt.Errorf("background daemon exited prematurely (%v); see log: %s", waitErr, logPath)
 		case <-deadline.C:
 			tail := readTailLines(logPath, 8)
 			if tail != "" {
-				return fmt.Errorf("timed out waiting for background daemon startup; log (%s):\n%s", logPath, tail)
+				return daemonPIDState{}, false, fmt.Errorf("timed out waiting for background daemon startup; log (%s):\n%s", logPath, tail)
 			}
-			return fmt.Errorf("timed out waiting for background daemon startup (log: %s)", logPath)
+			return daemonPIDState{}, false, fmt.Errorf("timed out waiting for background daemon startup (log: %s)", logPath)
 		case <-ticker.C:
 		}
 	}
+}
+
+func resolveTUIControlURL(adminFlag string, adminSet bool, pidFlag string) string {
+	if adminSet && strings.TrimSpace(adminFlag) != "" {
+		raw := strings.TrimSpace(adminFlag)
+		if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+			return strings.TrimRight(raw, "/")
+		}
+		return controlBaseURL(raw)
+	}
+	if pidPath, _, err := resolveDaemonPaths(pidFlag, ""); err == nil {
+		if st, exists, rerr := readPIDState(pidPath); exists && rerr == nil && st.PID > 0 && isProcessAlive(st.PID) && strings.TrimSpace(st.Admin) != "" {
+			return controlBaseURL(st.Admin)
+		}
+	}
+	return "http://127.0.0.1:9091"
 }
 
 func runStop(args []string) error {

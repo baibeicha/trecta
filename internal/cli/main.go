@@ -41,7 +41,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.4"
+const version = "0.1.0-b.5"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -200,8 +200,8 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	hiddenFlag := fs.Bool("hidden", false, "detach console window on Windows (used by OS autostart)")
 	var daemonFlag, shortDaemonFlag *bool
 	var pidFileFlag, logFileFlag *string
-	if name == "serve" {
-		daemonFlag = fs.Bool("daemon", false, "run serve detached in the background (survives closing console)")
+	if name == "serve" || name == "start" {
+		daemonFlag = fs.Bool("daemon", false, "run backend detached in the background (survives closing console)")
 		shortDaemonFlag = fs.Bool("d", false, "shorthand for --daemon")
 		pidFileFlag = fs.String("pid-file", "", "PID state file path (for -d/--daemon)")
 		logFileFlag = fs.String("log-file", "", "log output file path (for -d/--daemon)")
@@ -224,7 +224,7 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 		vcrMode:    *vcrMode,
 		vcrDB:      *vcrDB,
 	}
-	if name == "serve" {
+	if name == "serve" || name == "start" {
 		out.daemon = *daemonFlag || *shortDaemonFlag
 		out.pidFile = *pidFileFlag
 		out.logFile = *logFileFlag
@@ -329,10 +329,27 @@ func newDaemonHealthHook(d *daemon.Daemon, reg *health.Registry) *daemonHealthHo
 	return &daemonHealthHook{}
 }
 
+var launchTUI = tui.Run
+
 func runStart(args []string) error {
 	flags, err := parseDaemonFlags("start", args)
 	if err != nil {
 		return err
+	}
+	if flags.daemon {
+		st, reused, err := ensureDetachedDaemon(args, flags, true)
+		if err != nil {
+			return err
+		}
+		adminURL := controlBaseURL(st.Admin)
+		if reused {
+			fmt.Printf("attaching TUI to running trecta daemon (pid=%d, admin=%s)\n", st.PID, adminURL)
+		}
+		tuiErr := launchTUI(adminURL)
+		if st.PID > 0 && isProcessAlive(st.PID) {
+			fmt.Printf("trecta daemon still running in background (pid=%d, admin=%s; run 'trecta tui' to reattach or 'trecta stop' to stop)\n", st.PID, adminURL)
+		}
+		return tuiErr
 	}
 
 	fgui.Enable()
@@ -451,10 +468,17 @@ func runServe(args []string) error {
 func runTUI(args []string) error {
 	fs := flag.NewFlagSet("tui", flag.ContinueOnError)
 	controlURL := fs.String("admin", "http://127.0.0.1:9091", "trecta Control API URL")
+	pidFlag := fs.String("pid-file", "", "PID state file path (auto-discovers Control API when --admin is omitted)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return tui.Run(*controlURL)
+	adminSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "admin" {
+			adminSet = true
+		}
+	})
+	return launchTUI(resolveTUIControlURL(*controlURL, adminSet, *pidFlag))
 }
 
 func runValidate(args []string) error {
@@ -1773,11 +1797,11 @@ Usage:
   trecta <command> [flags]
 
 Commands:
-  start       Start proxy daemon, Control API, and interactive GoatUI dashboard
+  start       Start proxy daemon, Control API, and interactive GoatUI dashboard (use -d/--daemon to keep daemon running in background)
   serve       Start headless proxy listener and flecta Control API (use -d/--daemon for background)
   stop        Stop a running background trecta daemon cleanly
   status      Show status of the background or reachable trecta daemon
-  tui         Launch standalone GoatUI monitor connected to Control API
+  tui         Launch standalone GoatUI monitor connected to Control API (auto-discovers PID file)
   sysproxy    Manage OS system proxy (on|off|status) on Windows and Linux (GNOME/KDE)
   autostart   Manage login autostart for trecta serve (on|off|status) on Windows and Linux
   env         Print shell proxy exports (eval $(trecta env) or eval $(trecta env --off))

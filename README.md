@@ -30,6 +30,9 @@ trecta validate --config trecta.yaml
 # 2. Start proxy daemon, Control API, and interactive GoatUI dashboard in one process
 trecta start --config trecta.yaml
 
+# 2b. Or launch detached daemon in background + open TUI (closing TUI or console keeps daemon alive)
+trecta start -d --config trecta.yaml
+
 # 3. Or run headless daemon + Control API, and attach TUI separately
 trecta serve --config trecta.yaml --listen 127.0.0.1:8080 --admin 127.0.0.1:9091
 trecta tui --admin http://127.0.0.1:9091
@@ -61,8 +64,8 @@ Common flags for `start` and `serve`:
 - `--mitm`: enable MITM TLS inspection
 - `--vcr-mode <off|record|replay|auto>` and `--vcr-db <path>`: VCR traffic recording/replay
 - `--allow-local`: allow proxying to `127.0.0.1/32` (dev only)
-- `-d` / `--daemon` (`serve` only): run detached in the background (Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, Linux `Setsid` + `SIGHUP` ignored) so closing the terminal keeps `trecta` running
-- `--pid-file <path>` and `--log-file <path>` (`serve -d` / `stop` / `status`): custom PID state and log file paths (default under OS user cache dir `trecta/`)
+- `-d` / `--daemon` (`start` and `serve`): run backend detached in the background (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows, `Setsid` + `SIGHUP` ignored on Linux) so closing the terminal keeps `trecta` running; `start -d` then opens GoatUI attached to it (or reattaches if already running)
+- `--pid-file <path>` and `--log-file <path>` (`start -d` / `serve -d` / `stop` / `status` / `tui`): custom PID state and log file paths (default under OS user cache dir `trecta/`)
 - `--hidden`: detach console window on Windows / ignore `SIGHUP` on Unix (used by OS autostart)
 
 ## Remote `--config` URLs, `.env` Expansion, and Reload
