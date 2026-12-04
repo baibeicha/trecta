@@ -381,17 +381,41 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 					},
 					Outbound: "direct",
 				},
+				{
+					Match: trectacore.MatchRule{
+						GeoIP: []string{"private"},
+					},
+					Outbound: "direct",
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"private"},
+					},
+					Outbound: "direct",
+				},
 			},
 		},
 		{
 			Name:        "RU-Direct",
-			Description: "Direct access for Russian domains",
+			Description: "Direct access for Russian domains and IPs",
 			Enabled:     true,
 			Outbound:    "direct",
 			Routes: []trectacore.RouteConfig{
 				{
 					Match: trectacore.MatchRule{
 						DomainSuffix: []string{".ru", ".su", ".xn--p1ai"},
+					},
+					Outbound: "direct",
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"ru"},
+					},
+					Outbound: "direct",
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoIP: []string{"ru"},
 					},
 					Outbound: "direct",
 				},
@@ -406,12 +430,18 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 				{
 					Match: trectacore.MatchRule{
 						DomainSuffix: []string{
-							"openai.com",
-							"chatgpt.com",
-							"anthropic.com",
-							"claude.ai",
-							"gemini.google.com",
+							".openai.com",
+							".chatgpt.com",
+							".anthropic.com",
+							".claude.ai",
+							".gemini.google.com",
 						},
+					},
+					Outbound: proxyOutbound,
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"openai"},
 					},
 					Outbound: proxyOutbound,
 				},
@@ -425,7 +455,13 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 			Routes: []trectacore.RouteConfig{
 				{
 					Match: trectacore.MatchRule{
-						DomainSuffix: []string{"t.me", "telegram.org", "tdesktop.com"},
+						DomainSuffix: []string{".t.me", ".telegram.org", ".tdesktop.com"},
+					},
+					Outbound: proxyOutbound,
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"telegram"},
 					},
 					Outbound: proxyOutbound,
 				},
@@ -439,7 +475,13 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 			Routes: []trectacore.RouteConfig{
 				{
 					Match: trectacore.MatchRule{
-						DomainSuffix: []string{"github.com", "githubusercontent.com", "golang.org"},
+						DomainSuffix: []string{".github.com", ".githubusercontent.com", ".golang.org"},
+					},
+					Outbound: devOutbound,
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"github"},
 					},
 					Outbound: devOutbound,
 				},
@@ -453,7 +495,13 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 			Routes: []trectacore.RouteConfig{
 				{
 					Match: trectacore.MatchRule{
-						DomainSuffix: []string{"doubleclick.net", "googlesyndication.com", "googleadservices.com"},
+						DomainSuffix: []string{".doubleclick.net", ".googlesyndication.com", ".googleadservices.com"},
+					},
+					Outbound: "block",
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoSite: []string{"ads"},
 					},
 					Outbound: "block",
 				},

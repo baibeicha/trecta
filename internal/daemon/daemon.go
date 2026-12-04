@@ -30,11 +30,13 @@ import (
 	"github.com/baibeicha/trecta/internal/autostart"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
+	"github.com/baibeicha/trecta/internal/geomgr"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trecta/internal/sysproxy"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/pool"
@@ -72,6 +74,8 @@ type SettingsSnapshot struct {
 	Listeners        []trectacore.ListenerConfig     `json:"listeners"`
 	DefaultOutbound  string                          `json:"default_outbound"`
 	SSRF             trectacore.SSRFConfig           `json:"ssrf"`
+	Geo              trectacore.GeoConfig            `json:"geo,omitempty"`
+	GeoStats         *geo.Stats                      `json:"geo_stats,omitempty"`
 	DNS              trectacore.DNSConfig            `json:"dns"`
 	MITM             trectacore.MITMConfig           `json:"mitm"`
 	VCR              trectacore.VCRConfig            `json:"vcr"`
@@ -129,6 +133,8 @@ type RoutesSnapshot struct {
 	Mode            string                            `json:"mode"`
 	DefaultOutbound string                            `json:"default_outbound"`
 	SSRF            trectacore.SSRFConfig             `json:"ssrf"`
+	Geo             trectacore.GeoConfig              `json:"geo,omitempty"`
+	GeoStats        *geo.Stats                        `json:"geo_stats,omitempty"`
 	Routes            []trectacore.RouteConfig          `json:"routes"`
 	RouteGroups       []trectacore.RouteGroupConfig     `json:"route_groups,omitempty"`
 	RuleProfiles      []trectacore.RuleProfileConfig    `json:"rule_profiles,omitempty"`
@@ -144,6 +150,18 @@ type RoutesSnapshot struct {
 	Listeners       []string                          `json:"listeners,omitempty"`
 	Latencies       map[string]trectacore.ProbeResult `json:"latencies,omitempty"`
 	ActiveProbe     *trectacore.ProbeResult           `json:"active_probe,omitempty"`
+}
+
+// GeoStatusResponse combines disk/cache GeoIP/GeoSite status with live engine stats.
+type GeoStatusResponse struct {
+	geomgr.StatusResult
+	LiveStats *geo.Stats `json:"live_stats,omitempty"`
+}
+
+// GeoUpdateResponse summarizes a geo database update alongside refreshed status and stats.
+type GeoUpdateResponse struct {
+	GeoStatusResponse
+	Update geomgr.UpdateResult `json:"update"`
 }
 
 type connectionsQuery struct {
@@ -198,8 +216,10 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		cfg = trectacore.DefaultConfig()
 	} else {
 		copied := *cfg
+		copied.Geo = cloneGeoConfig(cfg.Geo)
 		cfg = &copied
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 	if log == nil {
 		log = slog.Default()
 	}
@@ -312,6 +332,25 @@ func (d *Daemon) Config() *trectacore.Config {
 // active config, routes, settings, listeners, SysProxy, or TUN state changes.
 func (d *Daemon) ConfigVersion() uint64 { return d.configVer.Load() }
 
+func cloneGeoConfig(src trectacore.GeoConfig) trectacore.GeoConfig {
+	out := src
+	if src.ResolveForGeoIP != nil {
+		v := *src.ResolveForGeoIP
+		out.ResolveForGeoIP = &v
+	}
+	return out
+}
+
+func (d *Daemon) geoStatsPtr() *geo.Stats {
+	if d.engine == nil {
+		return nil
+	}
+	if gs, ok := d.engine.GeoStats(); ok {
+		return &gs
+	}
+	return nil
+}
+
 func cloneDiagram(src map[string]config.DiagramNodePos) map[string]config.DiagramNodePos {
 	if len(src) == 0 {
 		return nil
@@ -411,6 +450,8 @@ func (d *Daemon) RoutesInfo() RoutesSnapshot {
 		Mode:              d.engine.Mode(),
 		DefaultOutbound:   cfg.DefaultOutbound,
 		SSRF:              cfg.SSRF,
+		Geo:               cloneGeoConfig(cfg.Geo),
+		GeoStats:          d.geoStatsPtr(),
 		Routes:            append([]trectacore.RouteConfig(nil), cfg.Routes...),
 		RouteGroups:       cloneRouteGroups(cfg.RouteGroups),
 		RuleProfiles:      cloneRuleProfiles(cfg.RuleProfiles),
@@ -518,6 +559,7 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 		Bypass:  append([]string(nil), cfg.SysProxy.Bypass...),
 	}
 	latencyCopy := cfg.LatencyTest
+	geoCopy := cloneGeoConfig(cfg.Geo)
 	subsCopy := append([]trectacore.SubscriptionConfig(nil), cfg.Subscriptions...)
 	chaosDisabled := cfg.Chaos.Disabled
 	dialTimeout := cfg.DialTimeout
@@ -533,6 +575,7 @@ func (d *Daemon) SaveRoutesOverride() (string, error) {
 		RuleProfiles:      cloneRuleProfiles(cfg.RuleProfiles),
 		ActiveRuleProfile: cfg.ActiveRuleProfile,
 		Outbounds:         append([]trectacore.OutboundConfig(nil), cfg.Outbounds...),
+		Geo:             &geoCopy,
 		DNS:             &dnsCopy,
 		MITM:            &mitmCopy,
 		VCR:             &vcrCopy,
@@ -621,6 +664,8 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 			AllowCIDRs:          append([]string(nil), cfg.SSRF.AllowCIDRs...),
 			DenyCIDRs:           append([]string(nil), cfg.SSRF.DenyCIDRs...),
 		},
+		Geo:      cloneGeoConfig(cfg.Geo),
+		GeoStats: d.geoStatsPtr(),
 		DNS: trectacore.DNSConfig{
 			DefaultUpstreams: append([]string(nil), cfg.DNS.DefaultUpstreams...),
 			Rules:            append([]trectacore.DNSRuleConfig(nil), cfg.DNS.Rules...),
@@ -877,6 +922,11 @@ func (d *Daemon) ApplySettingsUpdate(patch SettingsSnapshot) error {
 		AllowCIDRs:          append([]string(nil), patch.SSRF.AllowCIDRs...),
 		DenyCIDRs:           append([]string(nil), patch.SSRF.DenyCIDRs...),
 	}
+	if patch.Geo != (trectacore.GeoConfig{}) {
+		next.Geo = cloneGeoConfig(patch.Geo)
+	} else {
+		next.Geo = cloneGeoConfig(base.Geo)
+	}
 	next.DNS = trectacore.DNSConfig{
 		DefaultUpstreams: append([]string(nil), patch.DNS.DefaultUpstreams...),
 		Rules:            append([]trectacore.DNSRuleConfig(nil), patch.DNS.Rules...),
@@ -1065,6 +1115,11 @@ func (d *Daemon) ApplyRoutesUpdate(patch RoutesSnapshot) error {
 		AllowCIDRs:          append([]string(nil), patch.SSRF.AllowCIDRs...),
 		DenyCIDRs:           append([]string(nil), patch.SSRF.DenyCIDRs...),
 	}
+	if patch.Geo != (trectacore.GeoConfig{}) {
+		next.Geo = cloneGeoConfig(patch.Geo)
+	} else {
+		next.Geo = cloneGeoConfig(base.Geo)
+	}
 	next.Routes = append([]trectacore.RouteConfig(nil), patch.Routes...)
 
 	if patch.Outbounds != nil {
@@ -1183,6 +1238,11 @@ func (d *Daemon) ReloadConfig(cfg *trectacore.Config) error {
 	if cfg == nil {
 		return errors.New("daemon: nil config")
 	}
+	copied := *cfg
+	copied.Geo = cloneGeoConfig(cfg.Geo)
+	geomgr.ApplyDefaultGeoPaths(&copied)
+	cfg = &copied
+
 	if err := d.engine.Reload(cfg); err != nil {
 		return fmt.Errorf("daemon: reload config: %w", err)
 	}
@@ -1218,9 +1278,67 @@ func (d *Daemon) ReloadFromFile() error {
 		if err != nil {
 			return err
 		}
+		geomgr.ApplyDefaultGeoPaths(cfg)
 		return d.ReloadConfig(cfg)
 	}
 	return d.ReloadConfig(d.Config())
+}
+
+// GeoStatus inspects active GeoIP/GeoSite file status alongside live engine statistics.
+func (d *Daemon) GeoStatus() GeoStatusResponse {
+	d.mu.Lock()
+	var cfgCopy *trectacore.Config
+	if d.cfg != nil {
+		cp := *d.cfg
+		cp.Geo = cloneGeoConfig(d.cfg.Geo)
+		cfgCopy = &cp
+	}
+	d.mu.Unlock()
+	return GeoStatusResponse{
+		StatusResult: geomgr.InspectStatus(cfgCopy),
+		LiveStats:    d.geoStatsPtr(),
+	}
+}
+
+// UpdateGeo downloads and validates GeoIP/GeoSite databases via geomgr.Update,
+// updates active config geo paths, and hot-reloads the running engine.
+func (d *Daemon) UpdateGeo(ctx context.Context, opts geomgr.UpdateOptions) (GeoUpdateResponse, error) {
+	d.mu.Lock()
+	var cfgCopy *trectacore.Config
+	if d.cfg != nil {
+		cp := *d.cfg
+		cp.Geo = cloneGeoConfig(d.cfg.Geo)
+		cfgCopy = &cp
+	}
+	d.mu.Unlock()
+
+	upd, err := geomgr.Update(ctx, cfgCopy, opts)
+	if err != nil {
+		return GeoUpdateResponse{}, err
+	}
+
+	d.mu.Lock()
+	base := d.cfg
+	d.mu.Unlock()
+	if base == nil {
+		base = trectacore.DefaultConfig()
+	}
+	next := *base
+	next.Geo = cloneGeoConfig(base.Geo)
+	if upd.GeoIPPath != "" {
+		next.Geo.GeoIPPath = upd.GeoIPPath
+	}
+	if upd.GeoSitePath != "" {
+		next.Geo.GeoSitePath = upd.GeoSitePath
+	}
+	if err := d.ReloadConfig(&next); err != nil {
+		return GeoUpdateResponse{}, err
+	}
+
+	return GeoUpdateResponse{
+		GeoStatusResponse: d.GeoStatus(),
+		Update:            upd,
+	}, nil
 }
 
 // ListConfigs returns the active config path and discovered configuration files.
@@ -1296,6 +1414,7 @@ func (d *Daemon) SwitchConfig(targetPath string) (SettingsSnapshot, error) {
 	if err != nil {
 		return SettingsSnapshot{}, err
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 	if err := d.ReloadConfig(cfg); err != nil {
 		return SettingsSnapshot{}, err
 	}
@@ -2195,6 +2314,25 @@ func (d *Daemon) Routes(r *web.Router) {
 			"saved":   true,
 			"diagram": d.RoutesInfo().Diagram,
 		}, nil
+	})
+
+	r.GET("/api/v1/geo/status", func(context.Context) (GeoStatusResponse, error) {
+		return d.GeoStatus(), nil
+	})
+
+	r.POST("/api/v1/geo/update", func(ctx context.Context) (GeoUpdateResponse, error) {
+		req := web.Request(ctx)
+		var opts geomgr.UpdateOptions
+		if req != nil && req.Body != nil && req.ContentLength != 0 {
+			if err := json.NewDecoder(io.LimitReader(req.Body, 64<<10)).Decode(&opts); err != nil && !errors.Is(err, io.EOF) {
+				return GeoUpdateResponse{}, web.BadRequest("invalid geo update json: " + err.Error())
+			}
+		}
+		res, err := d.UpdateGeo(ctx, opts)
+		if err != nil {
+			return GeoUpdateResponse{}, web.BadRequest(err.Error())
+		}
+		return res, nil
 	})
 
 	info := openapi.Info{

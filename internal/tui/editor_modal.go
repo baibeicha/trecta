@@ -443,12 +443,62 @@ type routePreset struct {
 	name         string
 	exactDomains []string
 	domainSuffix []string
+	geoIP        []string
+	geoSite      []string
 }
 
 var routePresets = []routePreset{
 	{name: "custom"},
 	{
-		name: "AI (OpenAI/Claude/Gemini)",
+		name:    "BY + RU (GeoSite)",
+		geoSite: []string{"by", "ru"},
+	},
+	{
+		name:  "BY + RU (GeoIP)",
+		geoIP: []string{"by", "ru"},
+	},
+	{
+		name:         "BY + RU (DomainSuffix)",
+		domainSuffix: []string{".by", ".ru", ".su", ".xn--p1ai", ".xn--90ais"},
+	},
+	{
+		name:    "RU (GeoSite)",
+		geoSite: []string{"ru"},
+	},
+	{
+		name:  "RU (GeoIP)",
+		geoIP: []string{"ru"},
+	},
+	{
+		name:  "LAN / Private (GeoIP)",
+		geoIP: []string{"private"},
+	},
+	{
+		name:    "LAN / Local (GeoSite)",
+		geoSite: []string{"private"},
+	},
+	{
+		name:    "AI Services (GeoSite)",
+		geoSite: []string{"openai", "ai"},
+	},
+	{
+		name:    "YouTube (GeoSite)",
+		geoSite: []string{"youtube"},
+	},
+	{
+		name:    "Telegram (GeoSite)",
+		geoSite: []string{"telegram"},
+	},
+	{
+		name:    "GitHub (GeoSite)",
+		geoSite: []string{"github"},
+	},
+	{
+		name:    "Ads Block (GeoSite)",
+		geoSite: []string{"ads"},
+	},
+	{
+		name: "AI (DomainSuffix)",
 		domainSuffix: []string{
 			".openai.com", ".chatgpt.com", ".oaistatic.com", ".oaiusercontent.com",
 			".anthropic.com", ".claude.ai",
@@ -457,7 +507,7 @@ var routePresets = []routePreset{
 		},
 	},
 	{
-		name: "YouTube / Streaming",
+		name: "Streaming (DomainSuffix)",
 		domainSuffix: []string{
 			".youtube.com", ".youtu.be", ".ytimg.com", ".googlevideo.com",
 			".netflix.com", ".nflxvideo.net", ".twitch.tv", ".ttvnw.net",
@@ -465,24 +515,19 @@ var routePresets = []routePreset{
 		},
 	},
 	{
-		name: "Telegram / Discord",
+		name: "Telegram / Discord (Dom)",
 		domainSuffix: []string{
 			".telegram.org", ".t.me", ".telegra.ph", ".tdesktop.com",
 			".discord.com", ".discord.gg", ".discordapp.com", ".discordapp.net",
 		},
 	},
 	{
-		name: "GitHub / Dev",
+		name: "GitHub / Dev (Domain)",
 		domainSuffix: []string{
 			".github.com", ".githubusercontent.com", ".githubassets.com",
 			".gitlab.com", ".npmjs.org", ".pkg.go.dev", ".pypi.org",
 			".crates.io", ".docker.io", ".stackoverflow.com",
 		},
-	},
-	{
-		name:         "LAN / Local Bypass",
-		exactDomains: []string{"localhost"},
-		domainSuffix: []string{".local", ".lan", ".internal", ".home.arpa"},
 	},
 }
 
@@ -503,7 +548,22 @@ func findRoutePreset(name string) (routePreset, bool) {
 	return routePreset{}, false
 }
 
-func isPresetDomainsValue(val string, exact bool) bool {
+func presetFieldCSV(p routePreset, key string) string {
+	switch key {
+	case "exact_domains":
+		return strings.Join(p.exactDomains, ", ")
+	case "domain_suffix":
+		return strings.Join(p.domainSuffix, ", ")
+	case "geoip":
+		return strings.Join(p.geoIP, ", ")
+	case "geosite":
+		return strings.Join(p.geoSite, ", ")
+	default:
+		return ""
+	}
+}
+
+func isPresetFieldValue(key, val string) bool {
 	trimmed := strings.TrimSpace(val)
 	if trimmed == "" {
 		return true
@@ -512,13 +572,7 @@ func isPresetDomainsValue(val string, exact bool) bool {
 		if p.name == "custom" {
 			continue
 		}
-		var target string
-		if exact {
-			target = strings.Join(p.exactDomains, ", ")
-		} else {
-			target = strings.Join(p.domainSuffix, ", ")
-		}
-		if trimmed == target {
+		if trimmed == presetFieldCSV(p, key) {
 			return true
 		}
 	}
@@ -559,6 +613,8 @@ func newRouteEditModalWithApps(
 		{key: "subjects", label: "Subjects", kind: fieldText, value: strings.Join(r.Match.Subjects, ", "), hint: "e.g. work, socks"},
 		{key: "exact_domains", label: "ExactDomains", kind: fieldText, value: strings.Join(r.Match.ExactDomains, ", "), hint: "e.g. api.ipify.org"},
 		{key: "domain_suffix", label: "DomainSuffix", kind: fieldText, value: strings.Join(r.Match.DomainSuffix, ", "), hint: "e.g. .google.com, .ru"},
+		{key: "geoip", label: "GeoIP (CSV)", kind: fieldText, value: strings.Join(r.Match.GeoIP, ", "), hint: "e.g. private, by, ru"},
+		{key: "geosite", label: "GeoSite (CSV)", kind: fieldText, value: strings.Join(r.Match.GeoSite, ", "), hint: "e.g. youtube, github, ru"},
 		{key: "domain_regex", label: "DomainRegex", kind: fieldText, value: strings.Join(r.Match.DomainRegex, ", "), hint: "e.g. ^.*\\.internal$"},
 		{key: "url_regex", label: "URLRegex", kind: fieldText, value: strings.Join(r.Match.URLRegex, ", "), hint: "e.g. ^https://.*/api/v1/.*"},
 		{key: "ports", label: "Ports", kind: fieldText, value: joinUint16(r.Match.Ports), hint: "e.g. 80, 443"},
@@ -582,13 +638,21 @@ func newRouteEditModalWithApps(
 		}
 		exactVal := vals["exact_domains"].value
 		suffixVal := vals["domain_suffix"].value
+		geoIPVal := vals["geoip"].value
+		geoSiteVal := vals["geosite"].value
 		if presetName := vals["preset"].value; presetName != "" && presetName != "custom" {
 			if p, ok := findRoutePreset(presetName); ok {
-				if isPresetDomainsValue(exactVal, true) {
-					exactVal = strings.Join(p.exactDomains, ", ")
+				if isPresetFieldValue("exact_domains", exactVal) {
+					exactVal = presetFieldCSV(p, "exact_domains")
 				}
-				if isPresetDomainsValue(suffixVal, false) {
-					suffixVal = strings.Join(p.domainSuffix, ", ")
+				if isPresetFieldValue("domain_suffix", suffixVal) {
+					suffixVal = presetFieldCSV(p, "domain_suffix")
+				}
+				if isPresetFieldValue("geoip", geoIPVal) {
+					geoIPVal = presetFieldCSV(p, "geoip")
+				}
+				if isPresetFieldValue("geosite", geoSiteVal) {
+					geoSiteVal = presetFieldCSV(p, "geosite")
 				}
 			}
 		}
@@ -596,6 +660,8 @@ func newRouteEditModalWithApps(
 		next.Match.Subjects = splitCSV(vals["subjects"].value)
 		next.Match.ExactDomains = splitCSV(exactVal)
 		next.Match.DomainSuffix = splitCSV(suffixVal)
+		next.Match.GeoIP = splitCSV(geoIPVal)
+		next.Match.GeoSite = splitCSV(geoSiteVal)
 		next.Match.DomainRegex = splitCSV(vals["domain_regex"].value)
 		next.Match.URLRegex = splitCSV(vals["url_regex"].value)
 		next.Match.Ports = ports
@@ -624,14 +690,9 @@ func newRouteEditModalWithApps(
 		}
 		for i := range flds {
 			switch flds[i].key {
-			case "exact_domains":
-				if isPresetDomainsValue(flds[i].value, true) {
-					flds[i].value = strings.Join(p.exactDomains, ", ")
-					flds[i].cursor = len([]rune(flds[i].value))
-				}
-			case "domain_suffix":
-				if isPresetDomainsValue(flds[i].value, false) {
-					flds[i].value = strings.Join(p.domainSuffix, ", ")
+			case "exact_domains", "domain_suffix", "geoip", "geosite":
+				if isPresetFieldValue(flds[i].key, flds[i].value) {
+					flds[i].value = presetFieldCSV(p, flds[i].key)
 					flds[i].cursor = len([]rune(flds[i].value))
 				}
 			}

@@ -1462,6 +1462,8 @@ func ruleKindLabel(m trectacore.MatchRule) string {
 		return "App"
 	case len(m.ExactDomains) > 0 || len(m.DomainSuffix) > 0 || len(m.DomainKeywords) > 0 || len(m.DomainRegex) > 0 || len(m.URLRegex) > 0:
 		return "Domain"
+	case len(m.GeoSite) > 0 || len(m.GeoIP) > 0:
+		return "Geo"
 	case len(m.DestCIDRs) > 0 || len(m.ClientCIDRs) > 0:
 		return "CIDR"
 	case len(m.Ports) > 0 || len(m.PortRanges) > 0:
@@ -1508,6 +1510,14 @@ func summarizeRuleMatch(m trectacore.MatchRule) string {
 	} else if len(m.DomainKeywords) > 0 {
 		parts = append(parts, "~"+m.DomainKeywords[0])
 		extra += len(m.DomainKeywords) - 1
+	}
+	if len(m.GeoSite) > 0 {
+		parts = append(parts, "geosite:"+m.GeoSite[0])
+		extra += len(m.GeoSite) - 1
+	}
+	if len(m.GeoIP) > 0 {
+		parts = append(parts, "geoip:"+m.GeoIP[0])
+		extra += len(m.GeoIP) - 1
 	}
 	if len(m.ProcessNames) > 0 {
 		parts = append(parts, m.ProcessNames[0])

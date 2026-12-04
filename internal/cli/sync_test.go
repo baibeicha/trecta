@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,4 +111,130 @@ func TestRunValidateRemoteConfigURL(t *testing.T) {
 	if err := runValidate([]string{"--config", srv.URL + "/cfg.yaml"}); err != nil {
 		t.Fatalf("runValidate remote URL failed: %v", err)
 	}
+}
+
+func TestRunGeoStatusUpdateAndTest(t *testing.T) {
+	geoDir := filepath.Join(t.TempDir(), "geo")
+	t.Setenv("TRECTA_GEO_DIR", geoDir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/geoip.dat":
+			_, _ = w.Write(cliTestGeoIPDat(netip.MustParsePrefix("178.124.0.0/16"), "BY"))
+		case "/geosite.dat":
+			_, _ = w.Write(cliTestGeoSiteDat("GOOGLE", "google.com"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "trecta.yaml")
+	if err := os.WriteFile(cfgPath, []byte(`trecta:
+  version: 1
+  default_outbound: direct
+  geo:
+    resolve_for_geoip: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. status before update
+	var statusBefore bytes.Buffer
+	if err := runGeoToWriter([]string{"status", "--config", cfgPath}, &statusBefore); err != nil {
+		t.Fatalf("geo status before update: %v", err)
+	}
+	if !strings.Contains(statusBefore.String(), "not downloaded") {
+		t.Fatalf("expected 'not downloaded' in status output:\n%s", statusBefore.String())
+	}
+
+	// 2. update from mock server
+	var updOut bytes.Buffer
+	if err := runGeoToWriter([]string{
+		"update",
+		"--config", cfgPath,
+		"--geoip-url", srv.URL + "/geoip.dat",
+		"--geosite-url", srv.URL + "/geosite.dat",
+	}, &updOut); err != nil {
+		t.Fatalf("geo update: %v", err)
+	}
+	for _, want := range []string{"GeoIP Updated:", "GeoSite Updated:", "format=dat"} {
+		if !strings.Contains(updOut.String(), want) {
+			t.Fatalf("geo update output missing %q:\n%s", want, updOut.String())
+		}
+	}
+
+	// 3. status after update
+	var statusAfter bytes.Buffer
+	if err := runGeoToWriter([]string{"status", "--config", cfgPath}, &statusAfter); err != nil {
+		t.Fatalf("geo status after update: %v", err)
+	}
+	if !strings.Contains(statusAfter.String(), "present") || !strings.Contains(statusAfter.String(), "format=dat") {
+		t.Fatalf("expected updated status output:\n%s", statusAfter.String())
+	}
+
+	// 4. test IP and host
+	var testIPOut bytes.Buffer
+	if err := runGeoToWriter([]string{"test", "--config", cfgPath, "178.124.128.1"}, &testIPOut); err != nil {
+		t.Fatalf("geo test IP: %v", err)
+	}
+	if !strings.Contains(testIPOut.String(), "GeoIP Matches:     by") {
+		t.Fatalf("expected GeoIP match 'by' in:\n%s", testIPOut.String())
+	}
+
+	var testHostOut bytes.Buffer
+	if err := runGeoToWriter([]string{"test", "--config", cfgPath, "mail.google.com"}, &testHostOut); err != nil {
+		t.Fatalf("geo test host: %v", err)
+	}
+	if !strings.Contains(testHostOut.String(), "GeoSite Matches:   google") {
+		t.Fatalf("expected GeoSite match 'google' in:\n%s", testHostOut.String())
+	}
+
+	// 5. validate still succeeds cleanly even if a broken cache file were present
+	if err := os.WriteFile(filepath.Join(geoDir, "geoip.dat"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runValidate([]string{"--config", cfgPath}); err != nil {
+		t.Fatalf("runValidate should not fail with broken cache file: %v", err)
+	}
+}
+
+func appendCLIVarint(b []byte, v uint64) []byte {
+	for v >= 0x80 {
+		b = append(b, byte(v)|0x80)
+		v >>= 7
+	}
+	return append(b, byte(v))
+}
+
+func appendCLIBytes(b []byte, field uint64, val []byte) []byte {
+	b = appendCLIVarint(b, (field<<3)|2)
+	b = appendCLIVarint(b, uint64(len(val)))
+	return append(b, val...)
+}
+
+func appendCLIFieldVarint(b []byte, field uint64, val uint64) []byte {
+	b = appendCLIVarint(b, field<<3)
+	return appendCLIVarint(b, val)
+}
+
+func cliTestGeoIPDat(pfx netip.Prefix, code string) []byte {
+	var cm []byte
+	a := pfx.Addr().As4()
+	cm = appendCLIBytes(cm, 1, a[:])
+	cm = appendCLIFieldVarint(cm, 2, uint64(pfx.Bits()))
+	var msg []byte
+	msg = appendCLIBytes(msg, 1, []byte(code))
+	msg = appendCLIBytes(msg, 2, cm)
+	return appendCLIBytes(nil, 1, msg)
+}
+
+func cliTestGeoSiteDat(code, domain string) []byte {
+	var dm []byte
+	dm = appendCLIFieldVarint(dm, 1, 2)
+	dm = appendCLIBytes(dm, 2, []byte(domain))
+	var msg []byte
+	msg = appendCLIBytes(msg, 1, []byte(code))
+	msg = appendCLIBytes(msg, 2, dm)
+	return appendCLIBytes(nil, 1, msg)
 }

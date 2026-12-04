@@ -285,6 +285,12 @@ func TestLoadRulesTemplateAndBuild(t *testing.T) {
       - match:
           domain_suffix: [".by", ".ru"]
         outbound: direct
+      - match:
+          geosite: ["by", "ru"]
+        outbound: direct
+      - match:
+          geoip: ["by", "ru"]
+        outbound: direct
   - name: Apps-Direct
     enabled: true
     outbound: direct
@@ -334,5 +340,9 @@ active_rule_profile: Custom
 	}
 	if cfg.ActiveRuleProfile != "Custom" || len(cfg.RouteGroups) != 2 || cfg.RouteGroups[0].Name != "BY-RU-Direct" {
 		t.Fatalf("unexpected loaded custom rules: profile=%q groups=%+v", cfg.ActiveRuleProfile, cfg.RouteGroups)
+	}
+	routes := cfg.RouteGroups[0].Routes
+	if len(routes) != 3 || len(routes[1].Match.GeoSite) != 2 || routes[1].Match.GeoSite[0] != "by" || len(routes[2].Match.GeoIP) != 2 || routes[2].Match.GeoIP[1] != "ru" {
+		t.Fatalf("expected geosite/geoip YAML round-trip in BY-RU-Direct routes, got %+v", routes)
 	}
 }

@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -286,7 +288,7 @@ func newRoutesScreen(onRefresh func(), onUpdate ...func(daemon.RoutesSnapshot) e
 		return []string{
 			fmt.Sprintf("%d", row+1),
 			formatSubjectOrProcess(r.Match),
-			formatDomains(r.Match),
+			formatMatchSummary(r.Match),
 			formatPortsMethods(r.Match),
 			r.Outbound,
 		}
@@ -630,8 +632,18 @@ func (s *routesScreen) openExplainRouteModal() window.Modal {
 			s.diagram.SetHighlight(&exp)
 		}
 		s.loadErr = ""
-		s.statusNote = fmt.Sprintf("What-If %s -> %s (mode=%s, rule=%d, leader=%s)",
-			in.Host, exp.TargetOutbound, exp.Mode, exp.MatchedRuleIndex, emptyDash(exp.ResolvedLeader))
+		var meta []string
+		meta = append(meta, fmt.Sprintf("mode=%s", exp.Mode))
+		meta = append(meta, fmt.Sprintf("rule=%d", exp.MatchedRuleIndex))
+		if exp.MatchedRuleGroup != "" {
+			meta = append(meta, fmt.Sprintf("group=%s", exp.MatchedRuleGroup))
+		}
+		if exp.DestIP != "" {
+			meta = append(meta, fmt.Sprintf("ip=%s", exp.DestIP))
+		}
+		meta = append(meta, fmt.Sprintf("leader=%s", emptyDash(exp.ResolvedLeader)))
+		s.statusNote = fmt.Sprintf("What-If %s -> %s (%s)",
+			in.Host, exp.TargetOutbound, strings.Join(meta, ", "))
 		return nil
 	})
 }
@@ -703,32 +715,80 @@ func (s *routesScreen) applyPatch(next daemon.RoutesSnapshot) error {
 
 func cloneSnapshot(snap daemon.RoutesSnapshot) daemon.RoutesSnapshot {
 	cp := snap
-	cp.SSRF.AllowCIDRs = append([]string(nil), snap.SSRF.AllowCIDRs...)
-	cp.SSRF.DenyCIDRs = append([]string(nil), snap.SSRF.DenyCIDRs...)
-	cp.Routes = append([]trectacore.RouteConfig(nil), snap.Routes...)
+	cp.SSRF.AllowCIDRs = slices.Clone(snap.SSRF.AllowCIDRs)
+	cp.SSRF.DenyCIDRs = slices.Clone(snap.SSRF.DenyCIDRs)
+	cp.Routes = cloneRouteConfigs(snap.Routes)
 	if len(snap.RouteGroups) > 0 {
 		cp.RouteGroups = make([]trectacore.RouteGroupConfig, len(snap.RouteGroups))
 		for i, g := range snap.RouteGroups {
-			g.Routes = append([]trectacore.RouteConfig(nil), g.Routes...)
+			g.Routes = cloneRouteConfigs(g.Routes)
 			cp.RouteGroups[i] = g
 		}
 	}
 	if len(snap.RuleProfiles) > 0 {
 		cp.RuleProfiles = make([]trectacore.RuleProfileConfig, len(snap.RuleProfiles))
 		for i, p := range snap.RuleProfiles {
-			p.EnabledGroups = append([]string(nil), p.EnabledGroups...)
-			if len(p.GroupOutbounds) > 0 {
-				m := make(map[string]string, len(p.GroupOutbounds))
-				for k, v := range p.GroupOutbounds {
-					m[k] = v
-				}
-				p.GroupOutbounds = m
-			}
+			p.EnabledGroups = slices.Clone(p.EnabledGroups)
+			p.GroupOutbounds = maps.Clone(p.GroupOutbounds)
 			cp.RuleProfiles[i] = p
 		}
 	}
-	cp.Outbounds = append([]trectacore.OutboundConfig(nil), snap.Outbounds...)
-	cp.Subjects = append([]trectacore.SubjectConfig(nil), snap.Subjects...)
+	cp.Outbounds = slices.Clone(snap.Outbounds)
+	cp.Subjects = slices.Clone(snap.Subjects)
+	return cp
+}
+
+func cloneRouteConfigs(src []trectacore.RouteConfig) []trectacore.RouteConfig {
+	if src == nil {
+		return nil
+	}
+	out := make([]trectacore.RouteConfig, len(src))
+	for i, r := range src {
+		r.Match = cloneMatchRule(r.Match)
+		out[i] = r
+	}
+	return out
+}
+
+func cloneMatchRule(m trectacore.MatchRule) trectacore.MatchRule {
+	cp := m
+	cp.Subjects = slices.Clone(m.Subjects)
+	cp.SubjectTags = maps.Clone(m.SubjectTags)
+	cp.Protocols = slices.Clone(m.Protocols)
+	cp.Networks = slices.Clone(m.Networks)
+	cp.ExactDomains = slices.Clone(m.ExactDomains)
+	cp.DomainSuffix = slices.Clone(m.DomainSuffix)
+	cp.DomainKeywords = slices.Clone(m.DomainKeywords)
+	cp.DomainRegex = slices.Clone(m.DomainRegex)
+	cp.GeoIP = slices.Clone(m.GeoIP)
+	cp.GeoSite = slices.Clone(m.GeoSite)
+	cp.DestCIDRs = slices.Clone(m.DestCIDRs)
+	cp.ClientCIDRs = slices.Clone(m.ClientCIDRs)
+	cp.Ports = slices.Clone(m.Ports)
+	cp.PortRanges = slices.Clone(m.PortRanges)
+	cp.Methods = slices.Clone(m.Methods)
+	cp.URLRegex = slices.Clone(m.URLRegex)
+	cp.PathPrefixes = slices.Clone(m.PathPrefixes)
+	cp.Headers = maps.Clone(m.Headers)
+	cp.QueryParams = maps.Clone(m.QueryParams)
+	cp.ProcessNames = slices.Clone(m.ProcessNames)
+	cp.ProcessPaths = slices.Clone(m.ProcessPaths)
+	if len(m.AllOf) > 0 {
+		cp.AllOf = make([]trectacore.MatchRule, len(m.AllOf))
+		for i, sub := range m.AllOf {
+			cp.AllOf[i] = cloneMatchRule(sub)
+		}
+	}
+	if len(m.AnyOf) > 0 {
+		cp.AnyOf = make([]trectacore.MatchRule, len(m.AnyOf))
+		for i, sub := range m.AnyOf {
+			cp.AnyOf[i] = cloneMatchRule(sub)
+		}
+	}
+	if m.Not != nil {
+		notCp := cloneMatchRule(*m.Not)
+		cp.Not = &notCp
+	}
 	return cp
 }
 
@@ -1231,6 +1291,23 @@ func joinOrAny(items []string) string {
 	return strings.Join(items, ",")
 }
 
+func formatMatchSummary(m trectacore.MatchRule) string {
+	var parts []string
+	if dom := formatDomains(m); dom != "*" {
+		parts = append(parts, dom)
+	}
+	if len(m.GeoIP) > 0 {
+		parts = append(parts, "geoip:"+strings.Join(m.GeoIP, ","))
+	}
+	if len(m.DestCIDRs) > 0 {
+		parts = append(parts, "cidr:"+strings.Join(m.DestCIDRs, ","))
+	}
+	if len(parts) == 0 {
+		return "*"
+	}
+	return strings.Join(parts, " ")
+}
+
 func formatDomains(m trectacore.MatchRule) string {
 	var parts []string
 	if len(m.ExactDomains) > 0 {
@@ -1238,6 +1315,9 @@ func formatDomains(m trectacore.MatchRule) string {
 	}
 	if len(m.DomainSuffix) > 0 {
 		parts = append(parts, "*"+strings.Join(m.DomainSuffix, ","))
+	}
+	if len(m.GeoSite) > 0 {
+		parts = append(parts, "geosite:"+strings.Join(m.GeoSite, ","))
 	}
 	if len(m.DomainRegex) > 0 {
 		parts = append(parts, "re:"+strings.Join(m.DomainRegex, ","))

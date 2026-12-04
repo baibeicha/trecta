@@ -36,6 +36,7 @@ type RoutesOverride struct {
 	RuleProfiles      []trectacore.RuleProfileConfig `json:"rule_profiles,omitempty"`
 	ActiveRuleProfile string                         `json:"active_rule_profile,omitempty"`
 	Outbounds         []trectacore.OutboundConfig    `json:"outbounds,omitempty"`
+	Geo             *trectacore.GeoConfig           `json:"geo,omitempty"`
 	DNS             *trectacore.DNSConfig           `json:"dns,omitempty"`
 	MITM            *trectacore.MITMConfig          `json:"mitm,omitempty"`
 	VCR             *trectacore.VCRConfig           `json:"vcr,omitempty"`
@@ -352,6 +353,14 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 			merged[i] = ob
 		}
 		cfg.Outbounds = merged
+	}
+	if ov.Geo != nil {
+		geoCopy := *ov.Geo
+		if ov.Geo.ResolveForGeoIP != nil {
+			v := *ov.Geo.ResolveForGeoIP
+			geoCopy.ResolveForGeoIP = &v
+		}
+		cfg.Geo = geoCopy
 	}
 	if ov.DNS != nil {
 		cfg.DNS = *ov.DNS

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pool"
+	"github.com/baibeicha/trectacore/router"
 )
 
 func sampleClashSnapshot() daemon.RoutesSnapshot {
@@ -259,5 +261,247 @@ func TestRoutesClashRenderResponsiveAndNoEmoji(t *testing.T) {
 				t.Fatalf("expected Rule Groups in %dx%d Rules view", sz[0], sz[1])
 			}
 		}
+	}
+}
+
+func TestRoutesClashGeoIPAndGeoSiteRulesView(t *testing.T) {
+	snap := sampleClashSnapshot()
+	snap.RouteGroups = append(snap.RouteGroups, trectacore.RouteGroupConfig{
+		Name:     "Geo-Services",
+		Enabled:  true,
+		Outbound: "Proxy",
+		Routes: []trectacore.RouteConfig{
+			{Match: trectacore.MatchRule{GeoSite: []string{"youtube"}}},
+			{Match: trectacore.MatchRule{GeoIP: []string{"private"}}, Outbound: "direct"},
+		},
+	})
+	snap.Routes = []trectacore.RouteConfig{
+		{
+			Match: trectacore.MatchRule{
+				GeoSite: []string{"github"},
+				GeoIP:   []string{"by", "ru"},
+			},
+			Outbound: "direct",
+		},
+	}
+
+	rs := newRoutesScreen(nil, nil)
+	_, _ = rs.Update(routesMsg{routes: snap})
+	rs.setViewMode(routesViewRules)
+
+	// Select "Geo-Services" group (index 2).
+	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	buf := buffer.NewBuffer(140, 36)
+	rs.View(&tea.Frame{Buffer: buf})
+	txt := renderRectText(buf, 140, 36)
+	assertNoEmoji(t, txt)
+
+	for _, want := range []string{"geosite:github | geoip:by,ru -> direct", "geosite:youtube", "geoip:private"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected Rules view to contain %q, got:\n%s", want, txt)
+		}
+	}
+
+	// Move down to custom route #1 and verify Rules Inspector displays GeoSite and GeoIP lines.
+	_, _ = rs.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	buf = buffer.NewBuffer(140, 36)
+	rs.View(&tea.Frame{Buffer: buf})
+	txt = renderRectText(buf, 140, 36)
+	assertNoEmoji(t, txt)
+	for _, want := range []string{"GeoSite: github", "GeoIP: by, ru"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected Rules Inspector to contain %q, got:\n%s", want, txt)
+		}
+	}
+
+	// Verify Detail Modal renders GeoIP & GeoSite rows cleanly.
+	dm := newRouteDetailModal(0, snap.Routes[0])
+	dbuf := buffer.NewBuffer(100, 32)
+	dm.View(&tea.Frame{Buffer: dbuf})
+	dtxt := renderRectText(dbuf, 100, 32)
+	assertNoEmoji(t, dtxt)
+	if !strings.Contains(dtxt, "GeoIP:") || !strings.Contains(dtxt, "by, ru") || !strings.Contains(dtxt, "GeoSite:") || !strings.Contains(dtxt, "github") {
+		t.Fatalf("expected Route Detail Modal to render GeoIP and GeoSite fields, got:\n%s", dtxt)
+	}
+
+	// Verify Diagram View renders Geo card title and match summary.
+	rs.setViewMode(routesViewDiagram)
+	gbuf := buffer.NewBuffer(140, 36)
+	rs.View(&tea.Frame{Buffer: gbuf})
+	gtxt := renderRectText(gbuf, 140, 36)
+	assertNoEmoji(t, gtxt)
+	for _, want := range []string{"#1 · Geo", "geosite:github, geoip:by"} {
+		if !strings.Contains(gtxt, want) {
+			t.Fatalf("expected Diagram view to contain %q, got:\n%s", want, gtxt)
+		}
+	}
+
+	// Verify formatMatchSummary helper.
+	summary := formatMatchSummary(trectacore.MatchRule{GeoSite: []string{"openai"}, GeoIP: []string{"us"}})
+	if !strings.Contains(summary, "geosite:openai") || !strings.Contains(summary, "geoip:us") {
+		t.Fatalf("expected formatMatchSummary to include geosite and geoip, got %q", summary)
+	}
+}
+
+func TestRouteEditModalGeoIPAndGeoSiteRoundTrip(t *testing.T) {
+	// Verify every preset keeps predicates cleanly separated (never mixes ANDed domain/geo fields).
+	for _, p := range routePresets {
+		nonEmptyKinds := 0
+		if len(p.exactDomains) > 0 {
+			nonEmptyKinds++
+		}
+		if len(p.domainSuffix) > 0 {
+			nonEmptyKinds++
+		}
+		if len(p.geoIP) > 0 {
+			nonEmptyKinds++
+		}
+		if len(p.geoSite) > 0 {
+			nonEmptyKinds++
+		}
+		if nonEmptyKinds > 1 {
+			t.Fatalf("preset %q mixes %d ANDed predicate kinds; presets must not AND incompatible criteria", p.name, nonEmptyKinds)
+		}
+	}
+
+	// 1. Round-trip edit of an existing route with GeoIP and GeoSite.
+	orig := trectacore.RouteConfig{
+		Outbound: "Proxy",
+		Match: trectacore.MatchRule{
+			GeoIP:   []string{"by", "ru"},
+			GeoSite: []string{"youtube", "github"},
+		},
+	}
+	var saved trectacore.RouteConfig
+	m := newRouteEditModal(false, orig, []string{"direct", "Proxy", "block"}, func(r trectacore.RouteConfig) error {
+		saved = r
+		return nil
+	})
+	mbuf := buffer.NewBuffer(100, 30)
+	m.View(&tea.Frame{Buffer: mbuf})
+	mtxt := renderRectText(mbuf, 100, 30)
+	assertNoEmoji(t, mtxt)
+	for _, want := range []string{"GeoIP (CSV)", "GeoSite (CSV)", "by, ru", "youtube, github"} {
+		if !strings.Contains(mtxt, want) {
+			t.Fatalf("expected editor modal to render %q, got:\n%s", want, mtxt)
+		}
+	}
+
+	geoIPIdx := -1
+	geoSiteIdx := -1
+	for i, f := range m.fields {
+		switch f.key {
+		case "geoip":
+			geoIPIdx = i
+		case "geosite":
+			geoSiteIdx = i
+		}
+	}
+	if geoIPIdx < 0 || geoSiteIdx < 0 {
+		t.Fatalf("expected geoip and geosite fields in route editor modal")
+	}
+
+	// Navigate to geoip field, clear with Ctrl+U, type "private".
+	for m.focused != geoIPIdx {
+		_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	}
+	_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'u', Mod: input.ModCtrl}})
+	for _, r := range "private" {
+		_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: r}})
+	}
+
+	// Navigate to geosite field, clear with Ctrl+U, type "telegram, openai".
+	for m.focused != geoSiteIdx {
+		_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}})
+	}
+	_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: 'u', Mod: input.ModCtrl}})
+	for _, r := range "telegram, openai" {
+		if r == ' ' {
+			_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeySpace}})
+		} else {
+			_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRune, Rune: r}})
+		}
+	}
+
+	_, _ = m.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+	if !slices.Equal(saved.Match.GeoIP, []string{"private"}) {
+		t.Fatalf("expected saved GeoIP [private], got %v", saved.Match.GeoIP)
+	}
+	if !slices.Equal(saved.Match.GeoSite, []string{"telegram", "openai"}) {
+		t.Fatalf("expected saved GeoSite [telegram openai], got %v", saved.Match.GeoSite)
+	}
+
+	// 2. Preset cycling: custom -> BY + RU (GeoSite) -> BY + RU (GeoIP), verifying clean field replacement.
+	var savedPreset trectacore.RouteConfig
+	m2 := newRouteEditModal(true, trectacore.RouteConfig{}, []string{"direct", "Proxy"}, func(r trectacore.RouteConfig) error {
+		savedPreset = r
+		return nil
+	})
+	_, _ = m2.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyDown}}) // focus "preset"
+	_, _ = m2.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRight}})
+	fmap := fieldsToMap(m2.fields)
+	if fmap["preset"].value != "BY + RU (GeoSite)" || fmap["geosite"].value != "by, ru" || fmap["geoip"].value != "" {
+		t.Fatalf("unexpected fields after GeoSite preset: preset=%q geosite=%q geoip=%q", fmap["preset"].value, fmap["geosite"].value, fmap["geoip"].value)
+	}
+
+	_, _ = m2.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyRight}})
+	fmap = fieldsToMap(m2.fields)
+	if fmap["preset"].value != "BY + RU (GeoIP)" || fmap["geoip"].value != "by, ru" || fmap["geosite"].value != "" {
+		t.Fatalf("unexpected fields after GeoIP preset switch: preset=%q geoip=%q geosite=%q", fmap["preset"].value, fmap["geoip"].value, fmap["geosite"].value)
+	}
+
+	_, _ = m2.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+	if !slices.Equal(savedPreset.Match.GeoIP, []string{"by", "ru"}) || len(savedPreset.Match.GeoSite) != 0 || len(savedPreset.Match.DomainSuffix) != 0 {
+		t.Fatalf("unexpected saved preset route: %+v", savedPreset.Match)
+	}
+}
+
+func TestRoutesScreenExplainDestIPGroupAndCloneSnapshot(t *testing.T) {
+	rs := newRoutesScreen(nil, nil)
+	rs.SetPhase3Handlers(nil, func(in router.Input) (trectacore.RouteExplanation, error) {
+		return trectacore.RouteExplanation{
+			Mode:             trectacore.ModeRule,
+			Allowed:          true,
+			MatchedRuleIndex: 2,
+			MatchedRuleGroup: "BY-RU-Direct",
+			TargetOutbound:   "direct",
+			DestIP:           "178.124.128.1",
+		}, nil
+	}, nil, nil, nil, nil)
+
+	modal := rs.openExplainRouteModal()
+	if modal == nil {
+		t.Fatal("expected non-nil explain modal")
+	}
+	_, _ = modal.Update(tea.KeyMsg{Key: input.Key{Type: input.KeyEnter}})
+	if !strings.Contains(rs.statusNote, "group=BY-RU-Direct") || !strings.Contains(rs.statusNote, "ip=178.124.128.1") {
+		t.Fatalf("expected Explain statusNote to include MatchedRuleGroup and DestIP, got %q", rs.statusNote)
+	}
+
+	orig := daemon.RoutesSnapshot{
+		Routes: []trectacore.RouteConfig{
+			{Match: trectacore.MatchRule{GeoIP: []string{"ru"}, GeoSite: []string{"youtube"}}, Outbound: "direct"},
+		},
+		RouteGroups: []trectacore.RouteGroupConfig{
+			{
+				Name: "Geo",
+				Routes: []trectacore.RouteConfig{
+					{Match: trectacore.MatchRule{GeoIP: []string{"by"}, GeoSite: []string{"github"}}},
+				},
+			},
+		},
+	}
+	cp := cloneSnapshot(orig)
+	cp.Routes[0].Match.GeoIP[0] = "us"
+	cp.Routes[0].Match.GeoSite[0] = "openai"
+	cp.RouteGroups[0].Routes[0].Match.GeoIP[0] = "de"
+	cp.RouteGroups[0].Routes[0].Match.GeoSite[0] = "ads"
+
+	if orig.Routes[0].Match.GeoIP[0] != "ru" || orig.Routes[0].Match.GeoSite[0] != "youtube" {
+		t.Fatalf("cloneSnapshot mutated orig.Routes match slices: %+v", orig.Routes[0].Match)
+	}
+	if orig.RouteGroups[0].Routes[0].Match.GeoIP[0] != "by" || orig.RouteGroups[0].Routes[0].Match.GeoSite[0] != "github" {
+		t.Fatalf("cloneSnapshot mutated orig.RouteGroups match slices: %+v", orig.RouteGroups[0].Routes[0].Match)
 	}
 }

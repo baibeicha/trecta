@@ -11,6 +11,7 @@ import (
 
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/router"
 )
 
 func TestCanonicalKeyAndDeduplicate(t *testing.T) {
@@ -273,5 +274,93 @@ func TestBuildGroupsPreservesManualAndSeedsRules(t *testing.T) {
 	}
 	if !containsString(proxyPool.Pool.Members, "my-pool") || !containsString(proxyPool.Pool.Members, "Public-VLESS") || !containsString(proxyPool.Pool.Members, "Public-SS") || !containsString(proxyPool.Pool.Members, "Src-tg") {
 		t.Fatalf("unexpected Proxy members: %v", proxyPool.Pool.Members)
+	}
+}
+
+func TestDefaultRouteGroupsSeparateGeoAndDomainRules(t *testing.T) {
+	groups := defaultRouteGroups("Proxy", "Personal")
+	byName := make(map[string]trectacore.RouteGroupConfig, len(groups))
+	for _, g := range groups {
+		byName[g.Name] = g
+		for i, rc := range g.Routes {
+			m := rc.Match
+			predicates := 0
+			if len(m.DestCIDRs) > 0 {
+				predicates++
+			}
+			if len(m.DomainSuffix) > 0 {
+				predicates++
+			}
+			if len(m.GeoIP) > 0 {
+				predicates++
+			}
+			if len(m.GeoSite) > 0 {
+				predicates++
+			}
+			if predicates != 1 {
+				t.Fatalf("group %q rule[%d] must have exactly 1 match predicate (so OR semantics apply), got %d: %+v", g.Name, i, predicates, m)
+			}
+		}
+	}
+
+	if len(byName["Private-Local"].Routes) != 4 {
+		t.Fatalf("expected 4 Private-Local rules, got %d", len(byName["Private-Local"].Routes))
+	}
+	if len(byName["RU-Direct"].Routes) != 3 {
+		t.Fatalf("expected 3 RU-Direct rules, got %d", len(byName["RU-Direct"].Routes))
+	}
+	for _, name := range []string{"AI-Services", "Telegram", "Dev-Tools", "Ads-Block"} {
+		if len(byName[name].Routes) != 2 {
+			t.Fatalf("expected 2 rules in %s, got %d", name, len(byName[name].Routes))
+		}
+	}
+
+	// Verify independent matching inside trectacore.Engine (domain OR geosite OR geoip).
+	cfg := trectacore.DefaultConfig()
+	falseVal := false
+	cfg.Geo.ResolveForGeoIP = &falseVal
+	cfg.SSRF.AllowCIDRs = []string{"127.0.0.1/32"}
+	cfg.Outbounds = []trectacore.OutboundConfig{
+		{Name: "direct", Type: "direct"},
+		{Name: "block", Type: "block"},
+		{Name: "Proxy", Type: "direct"},
+		{Name: "Personal", Type: "direct"},
+		{Name: "Fallback", Type: "direct"},
+	}
+	cfg.RouteGroups = groups
+	for i := range cfg.RouteGroups {
+		cfg.RouteGroups[i].Enabled = true
+	}
+	cfg.DefaultOutbound = "Fallback"
+
+	eng, err := trectacore.New(cfg)
+	if err != nil {
+		t.Fatalf("trectacore.New: %v", err)
+	}
+	defer func() { _ = eng.Shutdown(context.Background()) }()
+
+	cases := []struct {
+		host      string
+		wantOut   string
+		wantGroup string
+	}{
+		{"api.openai.com", "Proxy", "AI-Services"},
+		{"oaistatic.com", "Proxy", "AI-Services"},
+		{"api.telegram.org", "Proxy", "Telegram"},
+		{"telegra.ph", "Proxy", "Telegram"},
+		{"vk.com", "direct", "RU-Direct"},
+		{"app.internal", "direct", "Private-Local"},
+		{"127.0.0.1", "direct", "Private-Local"},
+		{"raw.githubusercontent.com", "Personal", "Dev-Tools"},
+		{"ghcr.io", "Personal", "Dev-Tools"},
+		{"pagead2.googlesyndication.com", "block", "Ads-Block"},
+		{"static.criteo.com", "block", "Ads-Block"},
+		{"unmatched.notreal.xyz", "Fallback", ""},
+	}
+	for _, tc := range cases {
+		exp := eng.ExplainRoute(router.Input{Host: tc.host, Port: 443, Network: "tcp", Protocol: "https"})
+		if exp.TargetOutbound != tc.wantOut || exp.MatchedRuleGroup != tc.wantGroup {
+			t.Errorf("ExplainRoute(%q) = (out=%q, group=%q), want (out=%q, group=%q)", tc.host, exp.TargetOutbound, exp.MatchedRuleGroup, tc.wantOut, tc.wantGroup)
+		}
 	}
 }

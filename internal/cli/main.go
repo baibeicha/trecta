@@ -30,6 +30,7 @@ import (
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trecta/internal/daemon"
+	"github.com/baibeicha/trecta/internal/geomgr"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trecta/internal/sysproxy"
@@ -40,7 +41,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.2"
+const version = "0.1.0-b.3"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -139,6 +140,11 @@ func Main() {
 			fmt.Fprintf(os.Stderr, "switch failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "geo":
+		if err := runGeo(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "geo failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "version", "-v", "--version":
 		fmt.Printf("trecta %s\n", version)
 	case "-h", "--help", "help":
@@ -231,6 +237,7 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 	} else {
 		cfg = trectacore.DefaultConfig()
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 
 	if flags.allowLocal {
 		cfg.SSRF.AllowCIDRs = append(cfg.SSRF.AllowCIDRs, "127.0.0.1/32")
@@ -355,15 +362,19 @@ func runValidate(args []string) error {
 		return err
 	}
 	if !ok {
-		if err := trectacore.DefaultConfig().Validate(); err != nil {
+		cfg := trectacore.DefaultConfig()
+		geomgr.ApplyDefaultGeoPaths(cfg)
+		if err := cfg.Validate(); err != nil {
 			return err
 		}
 		fmt.Println("config valid (default)")
 		return nil
 	}
-	if _, err := config.Load(resolved); err != nil {
+	cfg, err := config.Load(resolved)
+	if err != nil {
 		return err
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 	fmt.Printf("config valid (%s)\n", sourceLabel)
 	return nil
 }
@@ -471,6 +482,7 @@ func runExec(args []string) error {
 	} else {
 		cfg = trectacore.DefaultConfig()
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 	if *allowLocal {
 		cfg.SSRF.AllowCIDRs = append(cfg.SSRF.AllowCIDRs, "127.0.0.1/32")
 	}
@@ -684,6 +696,7 @@ func runShare(args []string) error {
 	} else {
 		cfg = trectacore.DefaultConfig()
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 
 	adminAddr := strings.TrimSpace(os.Getenv("TRECTA_ADMIN"))
 	if adminAddr == "" {
@@ -828,6 +841,7 @@ func runSub(args []string) error {
 			SSRF:            &cfg.SSRF,
 			Routes:          cfg.Routes,
 			Outbounds:       cfg.Outbounds,
+			Geo:             optionalGeoPtr(cfg.Geo),
 			DNS:             &cfg.DNS,
 			LatencyTest:     &cfg.LatencyTest,
 			Subscriptions:   cfg.Subscriptions,
@@ -855,6 +869,7 @@ func runSub(args []string) error {
 			SSRF:            &cfg.SSRF,
 			Routes:          cfg.Routes,
 			Outbounds:       cfg.Outbounds,
+			Geo:             optionalGeoPtr(cfg.Geo),
 			DNS:             &cfg.DNS,
 			LatencyTest:     &cfg.LatencyTest,
 			Subscriptions:   cfg.Subscriptions,
@@ -895,6 +910,7 @@ func runSub(args []string) error {
 			SSRF:            &cfg.SSRF,
 			Routes:          cfg.Routes,
 			Outbounds:       cfg.Outbounds,
+			Geo:             optionalGeoPtr(cfg.Geo),
 			DNS:             &cfg.DNS,
 			LatencyTest:     &cfg.LatencyTest,
 			Subscriptions:   cfg.Subscriptions,
@@ -981,6 +997,7 @@ func runImport(args []string) error {
 		SSRF:            &cfg.SSRF,
 		Routes:          cfg.Routes,
 		Outbounds:       cfg.Outbounds,
+		Geo:             optionalGeoPtr(cfg.Geo),
 		DNS:             &cfg.DNS,
 		LatencyTest:     &cfg.LatencyTest,
 		Subscriptions:   cfg.Subscriptions,
@@ -1226,6 +1243,7 @@ func runProbe(args []string) error {
 	if err != nil {
 		return err
 	}
+	geomgr.ApplyDefaultGeoPaths(cfg)
 	reg := trectacore.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
@@ -1327,6 +1345,7 @@ func runMode(args []string) error {
 		SSRF:            &cfg.SSRF,
 		Routes:          cfg.Routes,
 		Outbounds:       cfg.Outbounds,
+		Geo:             optionalGeoPtr(cfg.Geo),
 		DNS:             &cfg.DNS,
 		LatencyTest:     &cfg.LatencyTest,
 		Subscriptions:   cfg.Subscriptions,
@@ -1480,6 +1499,163 @@ func runSwitch(args []string) error {
 	return nil
 }
 
+func optionalGeoPtr(g trectacore.GeoConfig) *trectacore.GeoConfig {
+	if g == (trectacore.GeoConfig{}) {
+		return nil
+	}
+	cp := g
+	if g.ResolveForGeoIP != nil {
+		v := *g.ResolveForGeoIP
+		cp.ResolveForGeoIP = &v
+	}
+	return &cp
+}
+
+func runGeo(args []string) error {
+	return runGeoToWriter(args, os.Stdout)
+}
+
+func runGeoToWriter(args []string, outW io.Writer) error {
+	subCmd := "status"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subCmd = strings.ToLower(strings.TrimSpace(args[0]))
+		args = args[1:]
+	}
+
+	fs := flag.NewFlagSet("geo "+subCmd, flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to trecta YAML/JSON config")
+	envPath := fs.String("env", "", "path to .env file")
+	geoIPURL := fs.String("geoip-url", "", "override geoip.dat download URL")
+	geoSiteURL := fs.String("geosite-url", "", "override geosite.dat download URL")
+	skipGeoIP := fs.Bool("skip-geoip", false, "skip downloading geoip.dat")
+	skipGeoSite := fs.Bool("skip-geosite", false, "skip downloading geosite.dat")
+	jsonOut := fs.Bool("json", false, "output result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	_, cfg, err := loadCLIConfig(*cfgPath, *envPath)
+	if err != nil {
+		return err
+	}
+
+	switch subCmd {
+	case "status":
+		st := geomgr.InspectStatus(cfg)
+		if *jsonOut {
+			enc := json.NewEncoder(outW)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		fmt.Fprintf(outW, "Cache Dir:         %s\n", st.CacheDir)
+		printGeoFileStatus(outW, "GeoIP", st.GeoIPPath, st.GeoIPExists, st.GeoIPSize, st.GeoIPModTime, st.GeoIPURL)
+		printGeoFileStatus(outW, "GeoSite", st.GeoSitePath, st.GeoSiteExists, st.GeoSiteSize, st.GeoSiteModTime, st.GeoSiteURL)
+		fmt.Fprintf(outW, "Builtin Fallback:  %v\n", !st.DisableBuiltinFallback)
+		fmt.Fprintf(outW, "Resolve For GeoIP: %v\n", st.ResolveForGeoIP)
+		if st.Stats != nil {
+			fmt.Fprintf(outW, "Loaded Stats:      geoip_codes=%d geoip_prefixes=%d (format=%s) geosite_categories=%d geosite_rules=%d (format=%s)\n",
+				st.Stats.GeoIPCodes, st.Stats.GeoIPPrefixes, formatOrBuiltin(st.Stats.GeoIPFormat),
+				st.Stats.GeoSiteCategories, st.Stats.GeoSiteRules, formatOrBuiltin(st.Stats.GeoSiteFormat))
+		}
+		if st.LoadError != "" {
+			fmt.Fprintf(outW, "Load Error:        %s\n", st.LoadError)
+		}
+		return nil
+
+	case "update":
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		res, err := geomgr.Update(ctx, cfg, geomgr.UpdateOptions{
+			GeoIPURL:    *geoIPURL,
+			GeoSiteURL:  *geoSiteURL,
+			SkipGeoIP:   *skipGeoIP,
+			SkipGeoSite: *skipGeoSite,
+		})
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(outW)
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		if res.GeoIPPath != "" {
+			fmt.Fprintf(outW, "GeoIP Updated:     %s (%d bytes)\n", res.GeoIPPath, res.GeoIPBytes)
+		}
+		if res.GeoSitePath != "" {
+			fmt.Fprintf(outW, "GeoSite Updated:   %s (%d bytes)\n", res.GeoSitePath, res.GeoSiteBytes)
+		}
+		fmt.Fprintf(outW, "Stats:             geoip_codes=%d geoip_prefixes=%d (format=%s) geosite_categories=%d geosite_rules=%d (format=%s)\n",
+			res.Stats.GeoIPCodes, res.Stats.GeoIPPrefixes, formatOrBuiltin(res.Stats.GeoIPFormat),
+			res.Stats.GeoSiteCategories, res.Stats.GeoSiteRules, formatOrBuiltin(res.Stats.GeoSiteFormat))
+		return nil
+
+	case "test":
+		rest := fs.Args()
+		if len(rest) != 1 || strings.TrimSpace(rest[0]) == "" {
+			return errors.New("usage: trecta geo test [--config path] [--env path] [--json] <host-or-ip>")
+		}
+		res, err := geomgr.TestLookup(cfg, rest[0])
+		if err != nil {
+			return err
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(outW)
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		fmt.Fprintf(outW, "Target:            %s\n", res.Target)
+		if res.IsIP {
+			fmt.Fprintf(outW, "Type:              ip\n")
+			fmt.Fprintf(outW, "IP:                %s\n", res.IP)
+		} else {
+			fmt.Fprintf(outW, "Type:              host\n")
+			fmt.Fprintf(outW, "Host:              %s\n", res.Host)
+			if len(res.ResolvedIPs) > 0 {
+				fmt.Fprintf(outW, "Resolved IPs:      %s\n", strings.Join(res.ResolvedIPs, ", "))
+			}
+		}
+		fmt.Fprintf(outW, "GeoIP Matches:     %s\n", joinOrNone(res.GeoIPMatches))
+		fmt.Fprintf(outW, "GeoSite Matches:   %s\n", joinOrNone(res.GeoSiteMatches))
+		fmt.Fprintf(outW, "Stats:             geoip_codes=%d geoip_prefixes=%d geosite_categories=%d geosite_rules=%d\n",
+			res.Stats.GeoIPCodes, res.Stats.GeoIPPrefixes, res.Stats.GeoSiteCategories, res.Stats.GeoSiteRules)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown geo subcommand %q (expected status|update|test)", subCmd)
+	}
+}
+
+func printGeoFileStatus(outW io.Writer, label, path string, exists bool, size int64, modTime time.Time, dlURL string) {
+	displayPath := path
+	if displayPath == "" {
+		displayPath = "(none; builtin fallback)"
+	}
+	status := "missing"
+	if exists {
+		status = fmt.Sprintf("present (%d bytes, updated %s)", size, modTime.Format(time.RFC3339))
+	} else if path == "" {
+		status = "not downloaded"
+	}
+	fmt.Fprintf(outW, "%-18s %s\n", label+" Path:", displayPath)
+	fmt.Fprintf(outW, "%-18s %s\n", label+" Status:", status)
+	fmt.Fprintf(outW, "%-18s %s\n", label+" URL:", dlURL)
+}
+
+func formatOrBuiltin(f string) string {
+	if strings.TrimSpace(f) == "" {
+		return "builtin"
+	}
+	return f
+}
+
+func joinOrNone(items []string) string {
+	if len(items) == 0 {
+		return "(none)"
+	}
+	return strings.Join(items, ", ")
+}
+
 func printUsage() {
 	fmt.Print(`trecta - modular proxy daemon, TUI & egress gateway
 
@@ -1504,10 +1680,11 @@ Commands:
   mode        Get or set global routing mode (rule|global|direct)
   configs     List discovered configuration files (* = active)
   switch      Hot-switch the running daemon to another config file
+  geo         Inspect, update, or test GeoIP/GeoSite databases (status|update|test)
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 
-Flags (start/serve/validate/exec/share/sub/import/probe):
+Flags (start/serve/validate/exec/share/sub/import/probe/geo):
   --config path   Path to trecta YAML/JSON file (auto-discovers trecta.yaml)
   --env path      Path to .env file (auto-discovers .env in cwd or config dir)
 `)

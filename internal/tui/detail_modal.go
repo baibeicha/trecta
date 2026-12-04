@@ -202,6 +202,8 @@ func newRouteDetailModal(idx int, r trectacore.RouteConfig, onEdit ...func() win
 		{label: "DomainSuffix", value: joinOrDash(r.Match.DomainSuffix), color: cell.ColorHex("#00D2FF")},
 		{label: "DomainKeywords", value: joinOrDash(r.Match.DomainKeywords)},
 		{label: "DomainRegex", value: joinOrDash(r.Match.DomainRegex)},
+		{label: "GeoIP", value: joinOrDash(r.Match.GeoIP), color: cell.ColorHex("#00D2FF")},
+		{label: "GeoSite", value: joinOrDash(r.Match.GeoSite), color: cell.ColorHex("#00D2FF")},
 		{label: "URLRegex", value: joinOrDash(r.Match.URLRegex)},
 		{label: "PathPrefixes", value: joinOrDash(r.Match.PathPrefixes)},
 		{label: "Ports", value: ports},

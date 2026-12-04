@@ -683,6 +683,12 @@ func (s *routesScreen) buildInspectorLines() []inspectorLine {
 		if len(r.Match.DomainSuffix) > 0 {
 			out = append(out, inspectorLine{text: "DomainSuffix: " + strings.Join(r.Match.DomainSuffix, ", "), fg: cell.ColorHex("#D0D0E0")})
 		}
+		if len(r.Match.GeoSite) > 0 {
+			out = append(out, inspectorLine{text: "GeoSite: " + strings.Join(r.Match.GeoSite, ", "), fg: cell.ColorHex("#00D2FF")})
+		}
+		if len(r.Match.GeoIP) > 0 {
+			out = append(out, inspectorLine{text: "GeoIP: " + strings.Join(r.Match.GeoIP, ", "), fg: cell.ColorHex("#00D2FF")})
+		}
 		if len(r.Match.DomainRegex) > 0 {
 			out = append(out, inspectorLine{text: "DomainRegex: " + strings.Join(r.Match.DomainRegex, ", "), fg: cell.ColorHex("#D0D0E0")})
 		}
@@ -720,6 +726,9 @@ func summarizeRouteMatch(m trectacore.MatchRule) string {
 	var parts []string
 	if dom := formatDomains(m); dom != "*" {
 		parts = append(parts, dom)
+	}
+	if len(m.GeoIP) > 0 {
+		parts = append(parts, "geoip:"+strings.Join(m.GeoIP, ","))
 	}
 	if sub := formatSubjectOrProcess(m); sub != "*" {
 		parts = append(parts, sub)
