@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -381,6 +382,10 @@ type RemoteSource struct {
 	lastHealthAt  time.Time
 	lastHealth    daemon.BackendHealthStatus
 	lastHealthErr error
+
+	logMu      sync.Mutex
+	logBuf     *fgui.LogBuffer
+	lastLogSeq uint64
 }
 
 // NewRemoteSource constructs a remote Control API DataSource.
@@ -541,6 +546,8 @@ func (s *RemoteSource) pollStatusAndRoutes(ctx context.Context, sender fgui.Send
 			}
 		}
 	}
+
+	s.pollLogs(reqCtx)
 }
 
 func (s *RemoteSource) Reload(ctx context.Context) error {
@@ -959,6 +966,69 @@ func (s *RemoteSource) RegisterHealthChecks(r *health.Registry) {
 		}
 		return nil
 	})
+}
+
+func (s *RemoteSource) SetLogBuffer(buf *fgui.LogBuffer) {
+	s.logMu.Lock()
+	s.logBuf = buf
+	s.lastLogSeq = 0
+	s.logMu.Unlock()
+}
+
+// InspectorSnapshot implements fgui.InspectorProvider by polling GET /api/v1/inspector
+// so Inspector Metrics and goroutines/memory show the running daemon instead of the TUI process.
+func (s *RemoteSource) InspectorSnapshot(ctx context.Context) (fgui.InspectorSnapshot, error) {
+	var snap fgui.InspectorSnapshot
+	if err := s.getJSON(ctx, "/api/v1/inspector", &snap); err != nil {
+		return fgui.InspectorSnapshot{}, err
+	}
+	return snap, nil
+}
+
+func (s *RemoteSource) pollLogs(ctx context.Context) {
+	s.logMu.Lock()
+	buf := s.logBuf
+	afterSeq := s.lastLogSeq
+	s.logMu.Unlock()
+	if buf == nil {
+		return
+	}
+
+	var resp daemon.DaemonLogsResponse
+	if err := s.getJSON(ctx, fmt.Sprintf("/api/v1/logs?after_seq=%d&limit=500", afterSeq), &resp); err != nil {
+		return
+	}
+	if len(resp.Records) == 0 {
+		return
+	}
+
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.logBuf != buf {
+		return
+	}
+	for _, entry := range resp.Records {
+		if entry.Seq <= s.lastLogSeq {
+			continue
+		}
+		var attrs []slog.Attr
+		if len(entry.Attrs) > 0 {
+			attrs = make([]slog.Attr, 0, len(entry.Attrs))
+			for _, a := range entry.Attrs {
+				if a.Key != "" {
+					attrs = append(attrs, slog.String(a.Key, a.Value))
+				}
+			}
+		}
+		buf.Record(fgui.LogRecord{
+			Time:    entry.Time,
+			Level:   slog.Level(entry.Level),
+			Module:  entry.Module,
+			Message: entry.Message,
+			Attrs:   attrs,
+		})
+		s.lastLogSeq = entry.Seq
+	}
 }
 
 func statsSnapshotsEqual(a, b trectacore.StatsSnapshot) bool {

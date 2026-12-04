@@ -492,7 +492,7 @@ func runStop(args []string) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	pidFlag := fs.String("pid-file", "", "PID state file path")
 	adminFlag := fs.String("admin", "", "Control API address (for stopping without PID file)")
-	timeoutFlag := fs.Duration("timeout", 8*time.Second, "maximum wait for graceful shutdown")
+	timeoutFlag := fs.Duration("timeout", 15*time.Second, "maximum wait for graceful shutdown")
 	forceFlag := fs.Bool("force", false, "force terminate process if graceful HTTP/SIGTERM shutdown fails")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -557,7 +557,7 @@ func runStop(args []string) error {
 
 	waitTimeout := *timeoutFlag
 	if waitTimeout <= 0 {
-		waitTimeout = 8 * time.Second
+		waitTimeout = 15 * time.Second
 	}
 
 	if st.PID > 0 {

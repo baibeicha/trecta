@@ -24,8 +24,10 @@ import (
 	"time"
 
 	"github.com/baibeicha/flecta/events"
+	fgui "github.com/baibeicha/flecta/goatui"
 	"github.com/baibeicha/flecta/web"
 	"github.com/baibeicha/flecta/web/health"
+	"github.com/baibeicha/flecta/web/metrics"
 	"github.com/baibeicha/flecta/web/openapi"
 	"github.com/baibeicha/flecta/web/sse"
 	"github.com/baibeicha/trecta/internal/autostart"
@@ -65,6 +67,8 @@ type Options struct {
 	AutostartManager *autostart.Manager
 	ShutdownToken    string
 	ShutdownFunc     func()
+	LogBuffer        *fgui.LogBuffer
+	Metrics          *metrics.Registry
 }
 
 // SettingsSnapshot represents all live-tunable modes and configuration values
@@ -167,6 +171,33 @@ type GeoUpdateResponse struct {
 	Update geomgr.UpdateResult `json:"update"`
 }
 
+// DaemonLogAttr holds a formatted key/value slog attribute.
+type DaemonLogAttr struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// DaemonLogEntry serializes one structured log record from the daemon ring buffer.
+type DaemonLogEntry struct {
+	Seq     uint64          `json:"seq"`
+	Time    time.Time       `json:"time"`
+	Level   int             `json:"level"`
+	Module  string          `json:"module,omitempty"`
+	Message string          `json:"message"`
+	Attrs   []DaemonLogAttr `json:"attrs,omitempty"`
+}
+
+// DaemonLogsResponse is returned by GET /api/v1/logs.
+type DaemonLogsResponse struct {
+	Seq     uint64           `json:"seq"`
+	Records []DaemonLogEntry `json:"records,omitempty"`
+}
+
+type logsQuery struct {
+	AfterSeq uint64 `query:"after_seq"`
+	Limit    int    `query:"limit"`
+}
+
 type connectionsQuery struct {
 	Limit int `query:"limit"`
 }
@@ -203,6 +234,8 @@ type Daemon struct {
 	wg               sync.WaitGroup
 	shutdownToken    string
 	shutdownFn       func()
+	logBuf           *fgui.LogBuffer
+	metricsReg       *metrics.Registry
 
 	probeMu       sync.RWMutex
 	lastProbe     trectacore.ProbeResult
@@ -319,6 +352,8 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		subWakeCh:     make(chan struct{}, 1),
 		shutdownToken: opts.ShutdownToken,
 		shutdownFn:    opts.ShutdownFunc,
+		logBuf:        opts.LogBuffer,
+		metricsReg:    opts.Metrics,
 	}, nil
 }
 
@@ -326,6 +361,26 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 func (d *Daemon) SetShutdownFunc(fn func()) {
 	d.mu.Lock()
 	d.shutdownFn = fn
+	d.mu.Unlock()
+}
+
+// SetLogBuffer attaches a GoatUI slog ring buffer exposed via GET /api/v1/logs.
+func (d *Daemon) SetLogBuffer(buf *fgui.LogBuffer) {
+	if buf == nil {
+		return
+	}
+	d.mu.Lock()
+	d.logBuf = buf
+	d.mu.Unlock()
+}
+
+// SetMetricsRegistry attaches flecta's metrics registry exposed via GET /api/v1/inspector.
+func (d *Daemon) SetMetricsRegistry(reg *metrics.Registry) {
+	if reg == nil {
+		return
+	}
+	d.mu.Lock()
+	d.metricsReg = reg
 	d.mu.Unlock()
 }
 
@@ -1668,7 +1723,9 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		_ = ln.Close()
 	}
 
-	if err := d.engine.Shutdown(ctx); err != nil {
+	drainCtx, cancelDrain := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancelDrain()
+	if err := d.engine.Shutdown(drainCtx); err != nil && (!errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil) {
 		errs = append(errs, err)
 	}
 	if vcrStore != nil {
@@ -1698,7 +1755,11 @@ func (d *Daemon) HealthCheck(context.Context) error {
 	shuttingDown := d.shuttingDown
 	eng := d.engine
 	lnCount := len(d.listeners)
+	reg := d.metricsReg
 	d.mu.Unlock()
+	if reg != nil {
+		d.syncProxyMetrics(reg)
+	}
 	if shuttingDown {
 		return errors.New("daemon: shutting down")
 	}
@@ -2349,6 +2410,20 @@ func (d *Daemon) Routes(r *web.Router) {
 		return res, nil
 	})
 
+	r.GET("/api/v1/logs", func(_ context.Context, q *logsQuery) (DaemonLogsResponse, error) {
+		var after uint64
+		var limit int
+		if q != nil {
+			after = q.AfterSeq
+			limit = q.Limit
+		}
+		return d.LogsInfo(after, limit), nil
+	})
+
+	r.GET("/api/v1/inspector", func(context.Context) (fgui.InspectorSnapshot, error) {
+		return d.InspectorInfo(), nil
+	})
+
 	r.POST("/api/v1/shutdown", func(ctx context.Context) (map[string]any, error) {
 		req := web.Request(ctx)
 		d.mu.Lock()
@@ -2515,6 +2590,93 @@ func extractHostFromTarget(raw string) string {
 		return strings.Trim(host, "[]")
 	}
 	return strings.Trim(s, "[]")
+}
+
+func (d *Daemon) LogsInfo(afterSeq uint64, limit int) DaemonLogsResponse {
+	d.mu.Lock()
+	buf := d.logBuf
+	d.mu.Unlock()
+	if buf == nil {
+		return DaemonLogsResponse{}
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	curSeq := buf.Seq()
+	recs := buf.Snapshot()
+	out := make([]DaemonLogEntry, 0, len(recs))
+	for _, rec := range recs {
+		if rec.Seq <= afterSeq {
+			continue
+		}
+		var attrs []DaemonLogAttr
+		if len(rec.Attrs) > 0 {
+			attrs = make([]DaemonLogAttr, 0, len(rec.Attrs))
+			for _, a := range rec.Attrs {
+				if a.Key == "" {
+					continue
+				}
+				attrs = append(attrs, DaemonLogAttr{Key: a.Key, Value: a.Value.String()})
+			}
+		}
+		out = append(out, DaemonLogEntry{
+			Seq:     rec.Seq,
+			Time:    rec.Time,
+			Level:   int(rec.Level),
+			Module:  rec.Module,
+			Message: rec.Message,
+			Attrs:   attrs,
+		})
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return DaemonLogsResponse{
+		Seq:     curSeq,
+		Records: out,
+	}
+}
+
+func (d *Daemon) syncProxyMetrics(reg *metrics.Registry) {
+	if reg == nil || d.engine == nil {
+		return
+	}
+	snap := d.engine.Snapshot()
+	var errCount uint64
+	for _, ob := range snap.Outbounds {
+		errCount += ob.Errors
+	}
+	reg.Set("trecta_active_connections", "Current number of active proxy connections.", nil, float64(snap.ActiveConns))
+	reg.Set("trecta_requests_total", "Total proxy requests handled by trectacore.", nil, float64(snap.TotalRequests))
+	reg.Set("trecta_blocked_requests_total", "Total blocked proxy requests.", nil, float64(snap.BlockedRequests))
+	reg.Set("trecta_config_reloads_total", "Total engine config reloads.", nil, float64(snap.ReloadCount))
+	reg.Set("trecta_errors_total", "Total outbound proxy dial/transfer errors.", nil, float64(errCount))
+}
+
+// InspectorInfo gathers daemon metrics (flecta HTTP/runtime + trectacore proxy counters)
+// and process runtime stats for remote GoatUI Inspector sessions.
+func (d *Daemon) InspectorInfo() fgui.InspectorSnapshot {
+	d.mu.Lock()
+	reg := d.metricsReg
+	d.mu.Unlock()
+
+	var samples []metrics.Sample
+	if reg != nil {
+		d.syncProxyMetrics(reg)
+		samples = reg.Snapshot()
+	} else {
+		tmp := metrics.NewRegistry()
+		d.syncProxyMetrics(tmp)
+		samples = tmp.Snapshot()
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return fgui.InspectorSnapshot{
+		Samples:    samples,
+		Goroutines: runtime.NumGoroutine(),
+		AllocBytes: ms.Alloc,
+	}
 }
 
 func isLoopbackRemoteAddr(remote string) bool {

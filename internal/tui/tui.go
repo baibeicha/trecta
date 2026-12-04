@@ -18,14 +18,19 @@ type BackendHealthHookDeps struct {
 	Daemon *daemon.Daemon   `optional:"true"`
 	Source DataSource       `optional:"true"`
 	Health *health.Registry `optional:"true"`
+	Logs   *fgui.LogBuffer  `optional:"true"`
 }
 
-// BackendHealthRegistrar wires trecta backend/TUN/SysProxy health checks into
-// flecta's Inspector health panel during DI container build.
+// BackendHealthRegistrar wires trecta backend/TUN/SysProxy health checks and
+// remote log streaming into flecta's Inspector during DI container build.
 type BackendHealthRegistrar struct{}
 
 type healthCheckRegistrar interface {
 	RegisterHealthChecks(r *health.Registry)
+}
+
+type logBufferSetter interface {
+	SetLogBuffer(buf *fgui.LogBuffer)
 }
 
 // NewBackendHealthRegistrar registers backend health checks when *health.Registry is present.
@@ -38,6 +43,11 @@ func NewBackendHealthRegistrar(deps BackendHealthHookDeps) *BackendHealthRegistr
 			if deps.Daemon != nil {
 				deps.Daemon.RegisterHealthChecks(deps.Health)
 			}
+		}
+	}
+	if deps.Logs != nil {
+		if setter, ok := deps.Source.(logBufferSetter); ok {
+			setter.SetLogBuffer(deps.Logs)
 		}
 	}
 	return &BackendHealthRegistrar{}
@@ -57,6 +67,7 @@ func Run(controlURL string, opts ...fgui.Option) error {
 		flecta.Set("flecta.goatui.mode", fgui.ModeApp),
 		flecta.Set("flecta.goatui.fps", 60),
 		flecta.Value[DataSource](src),
+		flecta.Of(func() fgui.InspectorProvider { return src }),
 		flecta.Of(NewBackendHealthRegistrar),
 		flecta.Of(NewDashboard),
 	)

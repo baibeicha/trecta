@@ -15,7 +15,7 @@ const winStillActive uint32 = 259
 func startDetachedCommand(buildCmd func() *exec.Cmd) (*exec.Cmd, error) {
 	cmd := buildCmd()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_BREAKAWAY_FROM_JOB,
+		CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_BREAKAWAY_FROM_JOB,
 		HideWindow:    true,
 	}
 	err := cmd.Start()
@@ -27,7 +27,7 @@ func startDetachedCommand(buildCmd func() *exec.Cmd) (*exec.Cmd, error) {
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		retryCmd := buildCmd()
 		retryCmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+			CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP,
 			HideWindow:    true,
 		}
 		if retryErr := retryCmd.Start(); retryErr == nil {

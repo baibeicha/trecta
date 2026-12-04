@@ -80,7 +80,9 @@ func InstallUserRoot(certPath string) error {
 	if runtime.GOOS != "windows" {
 		return errors.New("ca: automatic user root installation is currently implemented for Windows; import " + certPath + " manually")
 	}
-	out, err := exec.Command("certutil", "-user", "-addstore", "Root", certPath).CombinedOutput()
+	cmd := exec.Command("certutil", "-user", "-addstore", "Root", certPath)
+	setHiddenCmdAttr(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("ca: certutil failed: %w (%s)", err, string(out))
 	}

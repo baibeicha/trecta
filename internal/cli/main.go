@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/baibeicha/flecta"
+	"github.com/baibeicha/flecta/di"
 	fgui "github.com/baibeicha/flecta/goatui"
 	"github.com/baibeicha/flecta/lifecycle"
 	"github.com/baibeicha/flecta/web"
@@ -41,7 +42,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.5"
+const version = "0.1.0-b.6"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -181,6 +182,7 @@ type daemonFlags struct {
 	logFile       string
 	shutdownToken string
 	shutdownFunc  func()
+	logBuffer     *fgui.LogBuffer
 	vcrMode       string
 	vcrDB         string
 	listenSet     bool
@@ -311,22 +313,109 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 			VCRDB:          flags.vcrDB,
 			ShutdownToken:  flags.shutdownToken,
 			ShutdownFunc:   flags.shutdownFunc,
+			LogBuffer:      flags.logBuffer,
 		}),
 		flecta.Of(daemon.New),
 		flecta.Of(newDaemonHealthHook),
 	)
+	if flags.logBuffer != nil {
+		lb := flags.logBuffer
+		opts = append(opts, flecta.Decorate(func(prev *slog.Logger) *slog.Logger {
+			if prev != nil {
+				if _, already := prev.Handler().(teeSlogHandler); already {
+					return prev
+				}
+			}
+			var base slog.Handler
+			if prev != nil && prev.Handler() != nil {
+				base = prev.Handler()
+			} else if slog.Default() != nil {
+				base = slog.Default().Handler()
+			}
+			base = safeBaseSlogHandler(base)
+			return slog.New(teeSlogHandler{a: lb.Handler(), b: base})
+		}))
+	}
 	opts = append(opts, extra...)
 
 	return flecta.New(opts...), nil
 }
 
+type daemonHookDeps struct {
+	di.In
+
+	Daemon  *daemon.Daemon
+	Health  *health.Registry  `optional:"true"`
+	Metrics *metrics.Registry `optional:"true"`
+	Logs    *fgui.LogBuffer   `optional:"true"`
+}
+
 type daemonHealthHook struct{}
 
-func newDaemonHealthHook(d *daemon.Daemon, reg *health.Registry) *daemonHealthHook {
-	if d != nil && reg != nil {
-		d.RegisterHealthChecks(reg)
+func newDaemonHealthHook(deps daemonHookDeps) *daemonHealthHook {
+	if deps.Daemon != nil {
+		if deps.Health != nil {
+			deps.Daemon.RegisterHealthChecks(deps.Health)
+		}
+		if deps.Metrics != nil {
+			deps.Daemon.SetMetricsRegistry(deps.Metrics)
+		}
+		if deps.Logs != nil {
+			deps.Daemon.SetLogBuffer(deps.Logs)
+		}
 	}
 	return &daemonHealthHook{}
+}
+
+func safeBaseSlogHandler(h slog.Handler) slog.Handler {
+	// Wrapping stdlib *slog.defaultHandler and passing it to slog.SetDefault causes
+	// log.Default().output -> slog.defaultHandler -> teeSlogHandler -> log.Default().mu deadlock.
+	if h == nil || fmt.Sprintf("%T", h) == "*slog.defaultHandler" {
+		return slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})
+	}
+	return h
+}
+
+type teeSlogHandler struct {
+	a slog.Handler
+	b slog.Handler
+}
+
+func (h teeSlogHandler) Enabled(ctx context.Context, lvl slog.Level) bool {
+	return (h.a != nil && h.a.Enabled(ctx, lvl)) || (h.b != nil && h.b.Enabled(ctx, lvl))
+}
+
+func (h teeSlogHandler) Handle(ctx context.Context, r slog.Record) error {
+	var errA, errB error
+	if h.a != nil && h.a.Enabled(ctx, r.Level) {
+		errA = h.a.Handle(ctx, r.Clone())
+	}
+	if h.b != nil && h.b.Enabled(ctx, r.Level) {
+		errB = h.b.Handle(ctx, r)
+	}
+	return errors.Join(errA, errB)
+}
+
+func (h teeSlogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	var na, nb slog.Handler
+	if h.a != nil {
+		na = h.a.WithAttrs(attrs)
+	}
+	if h.b != nil {
+		nb = h.b.WithAttrs(attrs)
+	}
+	return teeSlogHandler{a: na, b: nb}
+}
+
+func (h teeSlogHandler) WithGroup(name string) slog.Handler {
+	var na, nb slog.Handler
+	if h.a != nil {
+		na = h.a.WithGroup(name)
+	}
+	if h.b != nil {
+		nb = h.b.WithGroup(name)
+	}
+	return teeSlogHandler{a: na, b: nb}
 }
 
 var launchTUI = tui.Run
@@ -397,8 +486,19 @@ func runServe(args []string) error {
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
 
+	logBuf := fgui.NewLogBuffer(500)
+	prevDefault := slog.Default()
+	if prevDefault != nil && prevDefault.Handler() != nil {
+		if _, already := prevDefault.Handler().(teeSlogHandler); !already {
+			base := safeBaseSlogHandler(prevDefault.Handler())
+			slog.SetDefault(slog.New(teeSlogHandler{a: logBuf.Handler(), b: base}))
+			defer slog.SetDefault(prevDefault)
+		}
+	}
+
 	flags.shutdownToken = shutdownToken
 	flags.shutdownFunc = cancelServe
+	flags.logBuffer = logBuf
 
 	app, err := buildDaemonApp(flags)
 	if err != nil {

@@ -131,6 +131,44 @@ func TestServeDaemonDetachStatusAndStop(t *testing.T) {
 		t.Fatalf("expected healthy Control API pid=%d on %s, got ok=%v hs=%+v", st.PID, st.Admin, ok, hs)
 	}
 
+	// Verify detached daemon captures slog logs (/api/v1/logs) and metrics (/api/v1/inspector).
+	client := directLocalHTTPClient(2 * time.Second)
+	logsResp, err := client.Get(controlBaseURL(st.Admin) + "/api/v1/logs?after_seq=0&limit=100")
+	if err != nil {
+		t.Fatalf("GET /api/v1/logs: %v", err)
+	}
+	defer func() { _ = logsResp.Body.Close() }()
+	var logsPayload struct {
+		Seq     uint64 `json:"seq"`
+		Records []struct {
+			Message string `json:"message"`
+		} `json:"records"`
+	}
+	if err := json.NewDecoder(logsResp.Body).Decode(&logsPayload); err != nil {
+		t.Fatalf("decode /api/v1/logs: %v", err)
+	}
+	if len(logsPayload.Records) == 0 {
+		t.Fatalf("expected detached daemon slog records on /api/v1/logs, got empty (%+v)", logsPayload)
+	}
+
+	inspResp, err := client.Get(controlBaseURL(st.Admin) + "/api/v1/inspector")
+	if err != nil {
+		t.Fatalf("GET /api/v1/inspector: %v", err)
+	}
+	defer func() { _ = inspResp.Body.Close() }()
+	var inspPayload struct {
+		Goroutines int `json:"goroutines"`
+		Samples    []struct {
+			Name string `json:"Name"`
+		} `json:"samples"`
+	}
+	if err := json.NewDecoder(inspResp.Body).Decode(&inspPayload); err != nil {
+		t.Fatalf("decode /api/v1/inspector: %v", err)
+	}
+	if inspPayload.Goroutines <= 0 || len(inspPayload.Samples) == 0 {
+		t.Fatalf("expected non-empty inspector snapshot from detached daemon, got %+v", inspPayload)
+	}
+
 	// Verify `trecta status --json`.
 	statusCmd := exec.Command(exe, "status", "--pid-file", pidPath, "--json")
 	statusCmd.Env = append(os.Environ(), "TRECTA_TEST_CLI=1")
