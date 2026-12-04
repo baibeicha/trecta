@@ -10,12 +10,12 @@ github.com/baibeicha/flecta/goatui v0.1.0-b.2 h1:tk3hW8x75VPbaPre39QQXqJgi1m4s8r
 github.com/baibeicha/flecta/goatui v0.1.0-b.2/go.mod h1:AccxmaGSjZoVJIartltx4oJ7xt8e604WR5J848elI94=
 github.com/baibeicha/goatui v0.1.0-b.1 h1:ZerAG2bI5zyoUcWVCcF/ok1HjLp1gHsAT9KVDzTSGBw=
 github.com/baibeicha/goatui v0.1.0-b.1/go.mod h1:QekBTpmd39P2M5YA6pusmVD10LCJTHKu28lFQwxL6t0=
-github.com/baibeicha/trectacore v0.1.0-b.2 h1:L5JId/zsCgZxUx11zVwnTlN8kQiN1lppU3IHMQXiXug=
-github.com/baibeicha/trectacore v0.1.0-b.2/go.mod h1:4qHTJMgnhNjzM/p8FxPz/Qm2JXV29xI7ZPz9eSidn6c=
+github.com/baibeicha/trectacore v0.1.0-b.3 h1:NR01m3+sQb1ygHwro6IQ8oD/f292eE7hFXTtbp/CJCE=
+github.com/baibeicha/trectacore v0.1.0-b.3/go.mod h1:4qHTJMgnhNjzM/p8FxPz/Qm2JXV29xI7ZPz9eSidn6c=
 github.com/baibeicha/trectacore/tun v0.1.0-b.4 h1:1/8p7Wc8SnyHNc5bozON8Dt7hF1yP2PndOaZ44LZVCU=
 github.com/baibeicha/trectacore/tun v0.1.0-b.4/go.mod h1:uMB1KlItpynnpD0c5cgNiP/x4/UEvKo2jUsKofqeKWo=
-github.com/baibeicha/trectacore/xtransports v0.1.0-b.3 h1:SsyjINWcvGCS3ezD7sDpqb4MBZ77zJ6/cyFg+W1OE8I=
-github.com/baibeicha/trectacore/xtransports v0.1.0-b.3/go.mod h1:Fx8k+VVlDjPupzb++upkxmX4TcJ17vhCfpp2Faw4PV4=
+github.com/baibeicha/trectacore/xtransports v0.1.0-b.4 h1:vTiiBc0AiI3otUhW+ATEOcU7PL0VmEgjcGNxjiCBJy8=
+github.com/baibeicha/trectacore/xtransports v0.1.0-b.4/go.mod h1:LYmd3501M7SVVxdRy1vocJ6KY/hc5GccROdAnqI+l4U=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=

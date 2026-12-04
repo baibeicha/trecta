@@ -42,7 +42,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.6"
+const version = "0.1.0-b.7"
 
 func Main() {
 	if len(os.Args) < 2 {

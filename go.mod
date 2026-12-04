@@ -8,9 +8,9 @@ require (
 	github.com/baibeicha/flecta/db/sqlite v0.1.0-b.1
 	github.com/baibeicha/flecta/goatui v0.1.0-b.2
 	github.com/baibeicha/goatui v0.1.0-b.1
-	github.com/baibeicha/trectacore v0.1.0-b.2
+	github.com/baibeicha/trectacore v0.1.0-b.3
 	github.com/baibeicha/trectacore/tun v0.1.0-b.4
-	github.com/baibeicha/trectacore/xtransports v0.1.0-b.3
+	github.com/baibeicha/trectacore/xtransports v0.1.0-b.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
