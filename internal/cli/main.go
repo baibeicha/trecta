@@ -41,7 +41,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.3"
+const version = "0.1.0-b.4"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -58,6 +58,16 @@ func Main() {
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
 			slog.Error("serve failed", "err", err)
+			os.Exit(1)
+		}
+	case "stop":
+		if err := runStop(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "stop failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "status":
+		if err := runStatus(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "status failed: %v\n", err)
 			os.Exit(1)
 		}
 	case "tui":
@@ -157,19 +167,24 @@ func Main() {
 }
 
 type daemonFlags struct {
-	configPath string
-	envPath    string
-	listenAddr string
-	adminAddr  string
-	allowLocal bool
-	sysProxy   bool
-	tun        bool
-	mitm       bool
-	hidden     bool
-	vcrMode    string
-	vcrDB      string
-	listenSet  bool
-	adminSet   bool
+	configPath    string
+	envPath       string
+	listenAddr    string
+	adminAddr     string
+	allowLocal    bool
+	sysProxy      bool
+	tun           bool
+	mitm          bool
+	hidden        bool
+	daemon        bool
+	pidFile       string
+	logFile       string
+	shutdownToken string
+	shutdownFunc  func()
+	vcrMode       string
+	vcrDB         string
+	listenSet     bool
+	adminSet      bool
 }
 
 func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
@@ -183,6 +198,14 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	tunFlag := fs.Bool("tun", false, "enable TUN virtual network adapter (requires admin/Wintun)")
 	mitmFlag := fs.Bool("mitm", false, "enable MITM TLS inspection")
 	hiddenFlag := fs.Bool("hidden", false, "detach console window on Windows (used by OS autostart)")
+	var daemonFlag, shortDaemonFlag *bool
+	var pidFileFlag, logFileFlag *string
+	if name == "serve" {
+		daemonFlag = fs.Bool("daemon", false, "run serve detached in the background (survives closing console)")
+		shortDaemonFlag = fs.Bool("d", false, "shorthand for --daemon")
+		pidFileFlag = fs.String("pid-file", "", "PID state file path (for -d/--daemon)")
+		logFileFlag = fs.String("log-file", "", "log output file path (for -d/--daemon)")
+	}
 	vcrMode := fs.String("vcr-mode", "", "VCR mode override (off|record|replay|auto)")
 	vcrDB := fs.String("vcr-db", "", "SQLite VCR database path")
 	if err := fs.Parse(args); err != nil {
@@ -200,6 +223,11 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 		hidden:     *hiddenFlag,
 		vcrMode:    *vcrMode,
 		vcrDB:      *vcrDB,
+	}
+	if name == "serve" {
+		out.daemon = *daemonFlag || *shortDaemonFlag
+		out.pidFile = *pidFileFlag
+		out.logFile = *logFileFlag
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -281,6 +309,8 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 			MITM:           flags.mitm,
 			VCRMode:        flags.vcrMode,
 			VCRDB:          flags.vcrDB,
+			ShutdownToken:  flags.shutdownToken,
+			ShutdownFunc:   flags.shutdownFunc,
 		}),
 		flecta.Of(daemon.New),
 		flecta.Of(newDaemonHealthHook),
@@ -325,17 +355,97 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	isDaemonChild := os.Getenv(envDaemonChild) == "1"
+	if flags.daemon && !isDaemonChild {
+		return spawnDetachedServe(args, flags)
+	}
 	if flags.hidden {
 		detachWindowsConsole()
 	}
+	if isDaemonChild {
+		ignoreHangupSignal()
+	}
+
+	readyPath := strings.TrimSpace(os.Getenv(envDaemonReady))
+	pidPath := strings.TrimSpace(flags.pidFile)
+	if pidPath == "" {
+		pidPath = strings.TrimSpace(os.Getenv(envDaemonPIDFile))
+	}
+	logPath := strings.TrimSpace(flags.logFile)
+	if logPath == "" {
+		logPath = strings.TrimSpace(os.Getenv(envDaemonLogFile))
+	}
+	shutdownToken := strings.TrimSpace(os.Getenv(envShutdownToken))
+
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+
+	flags.shutdownToken = shutdownToken
+	flags.shutdownFunc = cancelServe
+
 	app, err := buildDaemonApp(flags)
 	if err != nil {
+		writeReadyErr(readyPath, err)
 		return err
 	}
-	return lifecycle.Run(app,
-		lifecycle.WithBuildTimeout(15*time.Second),
+
+	runner := lifecycle.New(app,
+		lifecycle.WithBuildTimeout(20*time.Second),
 		lifecycle.WithStopTimeout(10*time.Second),
 	)
+	if err := runner.Start(serveCtx); err != nil {
+		writeReadyErr(readyPath, err)
+		return err
+	}
+
+	var adminAddr, cfgPath string
+	var listenAddrs []string
+	for _, inst := range app.Container().All() {
+		if srv, ok := inst.(*web.Server); ok && srv != nil {
+			if a := strings.TrimSpace(srv.Addr()); a != "" {
+				adminAddr = a
+			}
+		}
+		if d, ok := inst.(*daemon.Daemon); ok && d != nil {
+			listenAddrs = d.Addrs()
+			cfgPath = d.SettingsInfo().ConfigPath
+		}
+	}
+	if adminAddr == "" {
+		if flags.adminSet && strings.TrimSpace(flags.adminAddr) != "" {
+			adminAddr = strings.TrimSpace(flags.adminAddr)
+		} else {
+			adminAddr = "127.0.0.1:9091"
+		}
+	}
+
+	var pidState *daemonPIDState
+	if isDaemonChild || pidPath != "" {
+		resolvedPIDPath, resolvedLogPath, rerr := resolveDaemonPaths(pidPath, logPath)
+		if rerr == nil && resolvedPIDPath != "" {
+			st := daemonPIDState{
+				PID:       os.Getpid(),
+				Admin:     adminAddr,
+				Listen:    listenAddrs,
+				Config:    cfgPath,
+				Log:       resolvedLogPath,
+				PIDFile:   resolvedPIDPath,
+				Token:     shutdownToken,
+				StartedAt: time.Now().UTC(),
+			}
+			if werr := writeAtomicJSON(resolvedPIDPath, st, 0o600); werr == nil {
+				pidState = &st
+				defer removePIDFileIfOwned(resolvedPIDPath, os.Getpid())
+			}
+		}
+	}
+	if readyPath != "" {
+		writeReadyOK(readyPath, pidState)
+	}
+
+	waitErr := runner.Wait(serveCtx)
+	stopErr := runner.Stop(context.Background())
+	return errors.Join(waitErr, stopErr)
 }
 
 func runTUI(args []string) error {
@@ -1664,7 +1774,9 @@ Usage:
 
 Commands:
   start       Start proxy daemon, Control API, and interactive GoatUI dashboard
-  serve       Start headless proxy listener and flecta Control API
+  serve       Start headless proxy listener and flecta Control API (use -d/--daemon for background)
+  stop        Stop a running background trecta daemon cleanly
+  status      Show status of the background or reachable trecta daemon
   tui         Launch standalone GoatUI monitor connected to Control API
   sysproxy    Manage OS system proxy (on|off|status) on Windows and Linux (GNOME/KDE)
   autostart   Manage login autostart for trecta serve (on|off|status) on Windows and Linux

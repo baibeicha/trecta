@@ -34,6 +34,11 @@ trecta start --config trecta.yaml
 trecta serve --config trecta.yaml --listen 127.0.0.1:8080 --admin 127.0.0.1:9091
 trecta tui --admin http://127.0.0.1:9091
 
+# 3b. Run detached in the background (survives closing terminal on Linux & Windows)
+trecta serve -d --config trecta.yaml
+trecta status
+trecta stop
+
 # 4. Probe latency, exit IP, country, or check for IP/IPv6 leaks
 trecta probe --config trecta.yaml
 trecta probe --all
@@ -56,7 +61,9 @@ Common flags for `start` and `serve`:
 - `--mitm`: enable MITM TLS inspection
 - `--vcr-mode <off|record|replay|auto>` and `--vcr-db <path>`: VCR traffic recording/replay
 - `--allow-local`: allow proxying to `127.0.0.1/32` (dev only)
-- `--hidden`: detach console window on Windows (used by OS autostart)
+- `-d` / `--daemon` (`serve` only): run detached in the background (Windows `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, Linux `Setsid` + `SIGHUP` ignored) so closing the terminal keeps `trecta` running
+- `--pid-file <path>` and `--log-file <path>` (`serve -d` / `stop` / `status`): custom PID state and log file paths (default under OS user cache dir `trecta/`)
+- `--hidden`: detach console window on Windows / ignore `SIGHUP` on Unix (used by OS autostart)
 
 ## Remote `--config` URLs, `.env` Expansion, and Reload
 
@@ -271,6 +278,7 @@ flecta:
 - `GET /api/v1/settings` / `POST /api/v1/settings` / `POST /api/v1/settings/save` — runtime settings (`SysProxy`, `TUN`, `MITM`, `VCR`, `DNS`, `SSRF`, timeouts)
 - `GET /api/v1/configs` / `POST /api/v1/configs/switch` — list discovered configs and hot-switch active config
 - `POST /api/v1/reload` — hot-reload config, `.env`, and overrides
+- `POST /api/v1/shutdown` — graceful shutdown of a running daemon (loopback or `X-Trecta-Token`)
 - `POST /api/v1/sysproxy` — toggle OS system proxy
 - `POST /api/v1/autostart` — toggle OS autostart for `trecta serve`
 - `POST /api/v1/ca/install` — install MITM Root CA into user trust store

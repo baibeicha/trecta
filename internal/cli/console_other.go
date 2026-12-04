@@ -2,4 +2,15 @@
 
 package cli
 
-func detachWindowsConsole() {}
+import (
+	"os/signal"
+	"syscall"
+)
+
+func detachWindowsConsole() {
+	ignoreHangupSignal()
+}
+
+func ignoreHangupSignal() {
+	signal.Ignore(syscall.SIGHUP)
+}

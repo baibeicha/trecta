@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +63,8 @@ type Options struct {
 	VCRMode          string
 	VCRDB            string
 	AutostartManager *autostart.Manager
+	ShutdownToken    string
+	ShutdownFunc     func()
 }
 
 // SettingsSnapshot represents all live-tunable modes and configuration values
@@ -198,6 +201,8 @@ type Daemon struct {
 	runCtx           context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
+	shutdownToken    string
+	shutdownFn       func()
 
 	probeMu       sync.RWMutex
 	lastProbe     trectacore.ProbeResult
@@ -295,24 +300,33 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 	}
 
 	return &Daemon{
-		engine:      eng,
-		bus:         bus,
-		log:         log,
-		listenAddrs: listenAddrs,
-		adminAddr:   strings.TrimSpace(opts.AdminAddr),
-		configPath:  opts.ConfigPath,
-		envPath:     opts.EnvPath,
-		envExplicit: opts.EnvExplicit,
-		vcrStore:    vcrStore,
-		sysMgr:      sysproxy.NewManager(""),
-		autoMgr:     autoMgr,
-		cfg:         cfg,
-		startedAt:   time.Now(),
-		diagram:     config.LoadDiagramLayout(opts.ConfigPath),
-		latencies:   make(map[string]trectacore.ProbeResult),
-		subStatuses: syncSubStatuses(nil, cfg.Subscriptions),
-		subWakeCh:   make(chan struct{}, 1),
+		engine:        eng,
+		bus:           bus,
+		log:           log,
+		listenAddrs:   listenAddrs,
+		adminAddr:     strings.TrimSpace(opts.AdminAddr),
+		configPath:    opts.ConfigPath,
+		envPath:       opts.EnvPath,
+		envExplicit:   opts.EnvExplicit,
+		vcrStore:      vcrStore,
+		sysMgr:        sysproxy.NewManager(""),
+		autoMgr:       autoMgr,
+		cfg:           cfg,
+		startedAt:     time.Now(),
+		diagram:       config.LoadDiagramLayout(opts.ConfigPath),
+		latencies:     make(map[string]trectacore.ProbeResult),
+		subStatuses:   syncSubStatuses(nil, cfg.Subscriptions),
+		subWakeCh:     make(chan struct{}, 1),
+		shutdownToken: opts.ShutdownToken,
+		shutdownFn:    opts.ShutdownFunc,
 	}, nil
+}
+
+// SetShutdownFunc registers the callback triggered by POST /api/v1/shutdown.
+func (d *Daemon) SetShutdownFunc(fn func()) {
+	d.mu.Lock()
+	d.shutdownFn = fn
+	d.mu.Unlock()
 }
 
 // Engine returns the underlying trectacore.Engine.
@@ -2335,6 +2349,36 @@ func (d *Daemon) Routes(r *web.Router) {
 		return res, nil
 	})
 
+	r.POST("/api/v1/shutdown", func(ctx context.Context) (map[string]any, error) {
+		req := web.Request(ctx)
+		d.mu.Lock()
+		token := d.shutdownToken
+		fn := d.shutdownFn
+		d.mu.Unlock()
+
+		if token != "" {
+			provided := ""
+			if req != nil {
+				provided = strings.TrimSpace(req.Header.Get("X-Trecta-Token"))
+			}
+			if len(provided) != len(token) || subtle.ConstantTimeCompare([]byte(provided), []byte(token)) != 1 {
+				return nil, web.Unauthorized("invalid shutdown token")
+			}
+		} else if req != nil && !isLoopbackRemoteAddr(req.RemoteAddr) {
+			return nil, web.Forbidden("shutdown restricted to loopback requests")
+		}
+
+		if fn == nil {
+			return nil, web.BadRequest("shutdown handler not configured")
+		}
+		d.log.Info("control api requested graceful shutdown")
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			fn()
+		}()
+		return map[string]any{"stopping": true}, nil
+	})
+
 	info := openapi.Info{
 		Title:       "trecta Control API",
 		Version:     "0.1.0",
@@ -2471,4 +2515,23 @@ func extractHostFromTarget(raw string) string {
 		return strings.Trim(host, "[]")
 	}
 	return strings.Trim(s, "[]")
+}
+
+func isLoopbackRemoteAddr(remote string) bool {
+	s := strings.TrimSpace(remote)
+	if s == "" {
+		return true
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap().IsLoopback()
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = strings.Trim(host, "[]")
+	} else {
+		s = strings.Trim(s, "[]")
+	}
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return strings.EqualFold(s, "localhost")
 }

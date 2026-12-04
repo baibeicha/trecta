@@ -34,6 +34,11 @@ trecta start --config trecta.yaml
 trecta serve --config trecta.yaml --listen 127.0.0.1:8080 --admin 127.0.0.1:9091
 trecta tui --admin http://127.0.0.1:9091
 
+# 3b. Запуск в фоне (продолжает работать после закрытия консоли на Linux и Windows)
+trecta serve -d --config trecta.yaml
+trecta status
+trecta stop
+
 # 4. Замер задержки, Exit IP, страны или проверка утечек IP/IPv6
 trecta probe --config trecta.yaml
 trecta probe --all
@@ -56,7 +61,9 @@ trecta share --config trecta.yaml --pac
 - `--mitm`: включить MITM TLS-инспекцию
 - `--vcr-mode <off|record|replay|auto>` и `--vcr-db <path>`: режим VCR-записи/воспроизведения трафика
 - `--allow-local`: разрешить проксирование на `127.0.0.1/32` (только для разработки)
-- `--hidden`: отсоединить консольное окно в Windows (используется автозапуском ОС)
+- `-d` / `--daemon` (только `serve`): отсоединить процесс от консоли (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` на Windows, `Setsid` + игнорирование `SIGHUP` на Linux), чтобы закрытие терминала не останавливало демон
+- `--pid-file <path>` и `--log-file <path>` (`serve -d` / `stop` / `status`): явные пути PID-файла и лога (по умолчанию в пользовательском каталоге кэша `trecta/`)
+- `--hidden`: отсоединить консольное окно в Windows / игнорировать `SIGHUP` в Unix (используется автозапуском ОС)
 
 ## Удалённый `--config` по URL, `.env` и перезагрузка (`Reload`)
 
@@ -271,6 +278,7 @@ flecta:
 - `GET /api/v1/settings` / `POST /api/v1/settings` / `POST /api/v1/settings/save` — настройки (`SysProxy`, `TUN`, `MITM`, `VCR`, `DNS`, `SSRF`, таймауты)
 - `GET /api/v1/configs` / `POST /api/v1/configs/switch` — список конфигов и горячее переключение
 - `POST /api/v1/reload` — горячая перезагрузка конфига, `.env` и overrides
+- `POST /api/v1/shutdown` — штатная остановка запущенного демона (loopback или `X-Trecta-Token`)
 - `POST /api/v1/sysproxy` — управление системным прокси ОС
 - `POST /api/v1/autostart` — управление автозапуском `trecta serve`
 - `POST /api/v1/ca/install` — установка MITM Root CA в пользовательское хранилище доверенных сертификатов
