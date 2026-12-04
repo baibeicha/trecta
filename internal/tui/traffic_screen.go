@@ -134,6 +134,8 @@ func newTrafficScreen(label string, onRefresh func()) *trafficScreen {
 		case 4:
 			text = formatEventStatus(ev)
 			switch {
+			case text == "OPEN":
+				fg = cell.ColorHex("#00D2FF")
 			case text == "BLOCK" || ev.StatusCode >= 400 && ev.StatusCode < 500:
 				fg = cell.ColorHex("#FFB86C")
 			case text == "ERR" || ev.StatusCode >= 500:
@@ -222,6 +224,9 @@ func (s *trafficScreen) selectedEvent() (pipeline.TrafficEvent, bool) {
 }
 
 func formatEventStatus(ev pipeline.TrafficEvent) string {
+	if strings.EqualFold(ev.State, pipeline.EventStateOpen) && ev.Error == "" && ev.BlockedReason == "" {
+		return "OPEN"
+	}
 	if ev.StatusCode > 0 {
 		return strconv.Itoa(ev.StatusCode)
 	}
@@ -454,6 +459,15 @@ func (s *trafficScreen) Update(msg tea.Msg) (window.Screen, tea.Cmd) {
 }
 
 func (s *trafficScreen) appendEvent(ev pipeline.TrafficEvent) {
+	if ev.Request.ID != "" {
+		for i := len(s.events) - 1; i >= 0; i-- {
+			if s.events[i].Request.ID == ev.Request.ID {
+				s.events[i] = ev
+				s.rebuildFiltered()
+				return
+			}
+		}
+	}
 	s.events = append(s.events, ev)
 	if len(s.events) > s.maxEvents {
 		s.events = append([]pipeline.TrafficEvent(nil), s.events[len(s.events)-s.maxEvents:]...)

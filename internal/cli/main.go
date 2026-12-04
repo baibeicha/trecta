@@ -42,7 +42,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.7"
+const version = "0.1.0-b.8"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -1291,6 +1291,7 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	insecure := fs.Bool("insecure", false, "skip TLS verification when fetching subscription URLs")
 	noCheck := fs.Bool("no-check", false, "skip live latency probing and keep all deduplicated nodes")
 	noBackup := fs.Bool("no-backup", false, "do not create .bak before overwriting YAML")
+	fresh := fs.Bool("fresh", false, "ignore existing config outbounds and generate a standalone config")
 	dryRun := fs.Bool("dry-run", false, "run load/dedup/probe/build without writing output file")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -1306,37 +1307,48 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 
 	var targetPath string
 	var loadTarget string
-	switch {
-	case explicitCfg != "":
-		if config.IsRemoteURL(explicitCfg) {
-			cachedCfg, err := config.MaterializeRemoteConfig(context.Background(), explicitCfg, nil)
-			if err != nil {
-				return fmt.Errorf("load base config %q: %w", explicitCfg, err)
-			}
-			loadTarget = cachedCfg
+	if *fresh {
+		switch {
+		case outTarget != "":
 			targetPath = outTarget
-			if targetPath == "" {
+		case explicitCfg != "" && !config.IsRemoteURL(explicitCfg):
+			targetPath = explicitCfg
+		default:
+			targetPath = "trecta.yaml"
+		}
+	} else {
+		switch {
+		case explicitCfg != "":
+			if config.IsRemoteURL(explicitCfg) {
+				cachedCfg, err := config.MaterializeRemoteConfig(context.Background(), explicitCfg, nil)
+				if err != nil {
+					return fmt.Errorf("load base config %q: %w", explicitCfg, err)
+				}
+				loadTarget = cachedCfg
+				targetPath = outTarget
+				if targetPath == "" {
+					targetPath = "trecta.yaml"
+				}
+			} else {
+				loadTarget = explicitCfg
+				targetPath = outTarget
+				if targetPath == "" {
+					targetPath = explicitCfg
+				}
+			}
+		case outTarget != "":
+			targetPath = outTarget
+			if info, statErr := os.Stat(outTarget); statErr == nil && !info.IsDir() {
+				loadTarget = outTarget
+			}
+		default:
+			resolved, hasConfig := config.ResolvePath("")
+			if hasConfig {
+				loadTarget = resolved
+				targetPath = resolved
+			} else {
 				targetPath = "trecta.yaml"
 			}
-		} else {
-			loadTarget = explicitCfg
-			targetPath = outTarget
-			if targetPath == "" {
-				targetPath = explicitCfg
-			}
-		}
-	case outTarget != "":
-		targetPath = outTarget
-		if info, statErr := os.Stat(outTarget); statErr == nil && !info.IsDir() {
-			loadTarget = outTarget
-		}
-	default:
-		resolved, hasConfig := config.ResolvePath("")
-		if hasConfig {
-			loadTarget = resolved
-			targetPath = resolved
-		} else {
-			targetPath = "trecta.yaml"
 		}
 	}
 
@@ -1398,6 +1410,7 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 
 	if err := config.MergeAndWriteYAML(targetPath, buildRes, config.MergeOptions{
 		SourcePath: loadTarget,
+		Fresh:      *fresh,
 		NoBackup:   *noBackup,
 		DryRun:     *dryRun,
 	}); err != nil {
@@ -1911,7 +1924,7 @@ Commands:
   share       Generate PAC script, outbound share URIs, full config QR, and table QR
   sub         Manage proxy URL subscriptions (list|add|update|remove)
   import      Import proxy config/URI/subscription (or delegate to sync with --check/--out/paths)
-  sync        Load, deduplicate, probe, group, and merge proxy sources into trecta.yaml
+  sync        Load, deduplicate, probe, group, and merge proxy sources into trecta.yaml (--fresh for standalone)
   probe       Measure proxy latency, exit IP, group benchmarks (--group), or leaks (--leak)
   mode        Get or set global routing mode (rule|global|direct)
   configs     List discovered configuration files (* = active)

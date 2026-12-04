@@ -267,7 +267,7 @@ func renderFreshYAML(result *builder.BuildResult) ([]byte, error) {
 				{Name: "mixed-local", Type: "mixed", Listen: "127.0.0.1:8080"},
 			},
 			DNS: standaloneDNSSection{
-				DefaultUpstreams: []string{"1.1.1.1:53", "8.8.8.8:53"},
+				DefaultUpstreams: []string{"udp://1.1.1.1:53", "https://dns.google/dns-query"},
 			},
 			SSRF: standaloneSSRFSection{
 				DenyPrivateNetworks: true,

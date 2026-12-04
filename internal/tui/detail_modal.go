@@ -47,7 +47,10 @@ type detailModal struct {
 func newTrafficDetailModal(ev pipeline.TrafficEvent) *detailModal {
 	status := "-"
 	statusColor := cell.ColorHex("#D0D0E0")
-	if ev.StatusCode > 0 {
+	if ev.State == pipeline.EventStateOpen && ev.Error == "" && ev.BlockedReason == "" {
+		status = "OPEN"
+		statusColor = cell.ColorHex("#00D2FF")
+	} else if ev.StatusCode > 0 {
 		status = strconv.Itoa(ev.StatusCode)
 		if ev.StatusCode >= 400 {
 			statusColor = cell.ColorHex("#FFB86C")

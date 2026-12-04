@@ -98,6 +98,60 @@ flecta:
 	if _, err := os.Stat(dryOut); !os.IsNotExist(err) {
 		t.Fatalf("expected --dry-run not to create %s", dryOut)
 	}
+
+	// Verify --fresh + --rules ignores an existing config with placeholders and builds a standalone YAML.
+	freshOut := filepath.Join(dir, "free-proxies.yaml")
+	if err := os.WriteFile(freshOut, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rulesFile := filepath.Join(dir, "my-rules.yaml")
+	rulesYAML := `route_groups:
+  - name: BY-RU-Direct
+    enabled: true
+    outbound: direct
+    routes:
+      - match:
+          geoip: ["by", "ru"]
+        outbound: direct
+rule_profiles:
+  - name: Balanced
+    enabled_groups: ["BY-RU-Direct"]
+    default_outbound: Proxy
+    mode: rule
+active_rule_profile: Balanced
+default_outbound: Proxy
+`
+	if err := os.WriteFile(rulesFile, []byte(rulesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var freshBuf bytes.Buffer
+	if err := runSyncToWriter([]string{
+		"--fresh",
+		"--no-check",
+		"--rules", rulesFile,
+		"--out", freshOut,
+		feedPath,
+	}, &freshBuf); err != nil {
+		t.Fatalf("runSyncToWriter --fresh failed: %v", err)
+	}
+	freshRaw, err := os.ReadFile(freshOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshText := string(freshRaw)
+	if strings.Contains(freshText, "MY_HTTP_ADDR") || strings.Contains(freshText, "my-http") {
+		t.Fatalf("expected --fresh output to exclude existing personal outbounds/placeholders:\n%s", freshText)
+	}
+	if !strings.Contains(freshText, "udp://1.1.1.1:53") || !strings.Contains(freshText, "BY-RU-Direct") {
+		t.Fatalf("expected standalone DNS upstream and custom rules in --fresh output:\n%s", freshText)
+	}
+	freshCfg, err := config.Load(freshOut)
+	if err != nil {
+		t.Fatalf("config.Load on --fresh output failed: %v", err)
+	}
+	if freshCfg.DefaultOutbound != "Proxy" {
+		t.Fatalf("expected DefaultOutbound=Proxy, got %q", freshCfg.DefaultOutbound)
+	}
 }
 
 func TestRunValidateRemoteConfigURL(t *testing.T) {

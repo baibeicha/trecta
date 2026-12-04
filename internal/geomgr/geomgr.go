@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -316,7 +317,7 @@ func InspectStatus(cfg *trectacore.Config) StatusResult {
 }
 
 // TestLookup loads the effective GeoIP/GeoSite databases and tests target (host or IP)
-// against common GeoIP codes and GeoSite categories.
+// against all loaded GeoIP country/network codes and GeoSite categories.
 func TestLookup(cfg *trectacore.Config, target string) (TestResult, error) {
 	return TestLookupContext(context.Background(), cfg, target)
 }
@@ -352,20 +353,12 @@ func TestLookupContext(ctx context.Context, cfg *trectacore.Config, target strin
 		ip = ip.Unmap()
 		res.IsIP = true
 		res.IP = ip.String()
-		for _, code := range DefaultTestGeoIPCodes {
-			if db.MatchGeoIP(code, ip) {
-				res.GeoIPMatches = append(res.GeoIPMatches, code)
-			}
-		}
+		res.GeoIPMatches = db.MatchedGeoIPCodes(ip)
 		return res, nil
 	}
 
 	res.Host = host
-	for _, cat := range DefaultTestGeoSiteCategories {
-		if db.MatchGeoSite(cat, host) {
-			res.GeoSiteMatches = append(res.GeoSiteMatches, cat)
-		}
-	}
+	res.GeoSiteMatches = db.MatchedGeoSiteCategories(host)
 
 	resolveForGeoIP := eff.ResolveForGeoIP == nil || *eff.ResolveForGeoIP
 	if resolveForGeoIP {
@@ -387,16 +380,15 @@ func TestLookupContext(ctx context.Context, cfg *trectacore.Config, target strin
 					seenIP[ipStr] = struct{}{}
 					res.ResolvedIPs = append(res.ResolvedIPs, ipStr)
 				}
-				for _, code := range DefaultTestGeoIPCodes {
+				for _, code := range db.MatchedGeoIPCodes(ip) {
 					if _, matched := seenCode[code]; matched {
 						continue
 					}
-					if db.MatchGeoIP(code, ip) {
-						seenCode[code] = struct{}{}
-						res.GeoIPMatches = append(res.GeoIPMatches, code)
-					}
+					seenCode[code] = struct{}{}
+					res.GeoIPMatches = append(res.GeoIPMatches, code)
 				}
 			}
+			slices.Sort(res.GeoIPMatches)
 		}
 	}
 

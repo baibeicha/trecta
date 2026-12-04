@@ -253,6 +253,7 @@ func TestInspectStatusAndTestLookup(t *testing.T) {
 		{"5.255.255.77:443", "ru"},
 		{"1.2.3.4", "cn"},
 		{"8.8.8.8", "us"},
+		{"186.2.163.218", "nl"},
 	}
 	for _, tc := range ipCases {
 		tr, err := TestLookup(cfg, tc.target)
@@ -281,6 +282,7 @@ func TestInspectStatusAndTestLookup(t *testing.T) {
 		{"opencode.ai", "opencode"},
 		{"tut.by", "by"},
 		{"yandex.ru", "ru"},
+		{"ozon.ru", "category-ru"},
 	}
 	for _, tc := range hostCases {
 		tr, err := TestLookup(cfg, tc.target)
@@ -313,12 +315,13 @@ func sampleGeoIPDat() []byte {
 		testProtoGeoIP{code: "RU", cidrs: []netip.Prefix{netip.MustParsePrefix("5.255.255.0/24")}},
 		testProtoGeoIP{code: "CN", cidrs: []netip.Prefix{netip.MustParsePrefix("1.2.3.0/24")}},
 		testProtoGeoIP{code: "US", cidrs: []netip.Prefix{netip.MustParsePrefix("8.8.8.0/24")}},
+		testProtoGeoIP{code: "NL", cidrs: []netip.Prefix{netip.MustParsePrefix("186.2.163.0/24")}},
 	)
 }
 
 func sampleGeoSiteDat() []byte {
-	// Include google and cn (plus builtin categories are still available when DisableBuiltinFallback=false,
-	// or overridden categories can be verified cleanly).
+	// Include google, cn, and category-ru (plus builtin categories are still available
+	// when DisableBuiltinFallback=false).
 	return encodeTestGeoSiteList(
 		testProtoGeoSite{
 			code: "GOOGLE",
@@ -330,6 +333,12 @@ func sampleGeoSiteDat() []byte {
 			code: "CN",
 			domains: []testProtoDomain{
 				{typ: 2, value: "cn"},
+			},
+		},
+		testProtoGeoSite{
+			code: "CATEGORY-RU",
+			domains: []testProtoDomain{
+				{typ: 2, value: "ozon.ru"},
 			},
 		},
 	)

@@ -306,10 +306,12 @@ func TestDefaultRouteGroupsSeparateGeoAndDomainRules(t *testing.T) {
 	if len(byName["Private-Local"].Routes) != 4 {
 		t.Fatalf("expected 4 Private-Local rules, got %d", len(byName["Private-Local"].Routes))
 	}
-	if len(byName["RU-Direct"].Routes) != 3 {
-		t.Fatalf("expected 3 RU-Direct rules, got %d", len(byName["RU-Direct"].Routes))
+	for _, name := range []string{"RU-Direct", "Telegram"} {
+		if len(byName[name].Routes) != 3 {
+			t.Fatalf("expected 3 rules in %s, got %d", name, len(byName[name].Routes))
+		}
 	}
-	for _, name := range []string{"AI-Services", "Telegram", "Dev-Tools", "Ads-Block"} {
+	for _, name := range []string{"AI-Services", "Dev-Tools", "Ads-Block"} {
 		if len(byName[name].Routes) != 2 {
 			t.Fatalf("expected 2 rules in %s, got %d", name, len(byName[name].Routes))
 		}

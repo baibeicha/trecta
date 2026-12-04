@@ -101,6 +101,34 @@ func TestTrafficScreenFilterAndPause(t *testing.T) {
 	}
 }
 
+func TestTrafficScreenUpdatesOpenEventInPlace(t *testing.T) {
+	s := newTrafficScreen("test", nil)
+	_, _ = s.Update(trafficEventMsg{ev: pipeline.TrafficEvent{
+		Request:    pipeline.RequestMeta{ID: "c1", Protocol: "connect", Method: "CONNECT", Host: "example.com", Port: 443},
+		Outbound:   "Proxy",
+		StatusCode: 200,
+		Duration:   5 * time.Millisecond,
+		State:      pipeline.EventStateOpen,
+	}})
+	if got := s.activeEvents(); len(got) != 1 || formatEventStatus(got[0]) != "OPEN" {
+		t.Fatalf("expected 1 OPEN event, got %+v", got)
+	}
+
+	_, _ = s.Update(trafficEventMsg{ev: pipeline.TrafficEvent{
+		Request:    pipeline.RequestMeta{ID: "c1", Protocol: "connect", Method: "CONNECT", Host: "example.com", Port: 443},
+		Outbound:   "Proxy",
+		StatusCode: 200,
+		Duration:   2 * time.Second,
+		BytesIn:    1024,
+		BytesOut:   256,
+		State:      pipeline.EventStateClosed,
+	}})
+	got := s.activeEvents()
+	if len(got) != 1 || formatEventStatus(got[0]) != "200" || got[0].BytesIn != 1024 {
+		t.Fatalf("expected closed event to replace open event in place, got %+v", got)
+	}
+}
+
 func TestBuildEventCURL(t *testing.T) {
 	got := buildEventCURL(pipeline.TrafficEvent{
 		Request: pipeline.RequestMeta{

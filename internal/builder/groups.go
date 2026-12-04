@@ -409,7 +409,7 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 				},
 				{
 					Match: trectacore.MatchRule{
-						GeoSite: []string{"ru"},
+						GeoSite: []string{"ru", "category-ru", "category-gov-ru", "yandex", "vk", "mailru"},
 					},
 					Outbound: "direct",
 				},
@@ -441,7 +441,7 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 				},
 				{
 					Match: trectacore.MatchRule{
-						GeoSite: []string{"openai"},
+						GeoSite: []string{"category-ai-!cn", "openai", "anthropic", "google-gemini", "xai", "ai"},
 					},
 					Outbound: proxyOutbound,
 				},
@@ -462,6 +462,12 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 				{
 					Match: trectacore.MatchRule{
 						GeoSite: []string{"telegram"},
+					},
+					Outbound: proxyOutbound,
+				},
+				{
+					Match: trectacore.MatchRule{
+						GeoIP: []string{"telegram"},
 					},
 					Outbound: proxyOutbound,
 				},
@@ -501,7 +507,7 @@ func defaultRouteGroups(proxyOutbound, devOutbound string) []trectacore.RouteGro
 				},
 				{
 					Match: trectacore.MatchRule{
-						GeoSite: []string{"ads"},
+						GeoSite: []string{"category-ads-all", "ads"},
 					},
 					Outbound: "block",
 				},
