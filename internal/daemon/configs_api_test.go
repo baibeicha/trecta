@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -206,5 +208,68 @@ func TestConfigsDiscoveryAndHotSwitchAPI(t *testing.T) {
 	}
 	if active, _ := d.ListConfigs(); active != bPath {
 		t.Fatalf("expected active config to remain %q, got %q", bPath, active)
+	}
+}
+
+func TestRemoteURLSwitchAndReloadAPI(t *testing.T) {
+	t.Setenv("TRECTA_CACHE_DIR", t.TempDir())
+	dir := t.TempDir()
+	localPath := filepath.Join(dir, "local.yaml")
+	if err := os.WriteFile(localPath, []byte("trecta:\n  version: 1\n  default_outbound: direct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var remoteRev atomic.Int32
+	remoteRev.Store(1)
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/yaml")
+		if remoteRev.Load() == 1 {
+			_, _ = w.Write([]byte("trecta:\n  version: 1\n  outbounds:\n    - name: rem-one\n      type: direct\n  default_outbound: rem-one\n"))
+		} else {
+			_, _ = w.Write([]byte("trecta:\n  version: 1\n  outbounds:\n    - name: rem-two\n      type: direct\n  default_outbound: rem-two\n"))
+		}
+	}))
+	defer remoteSrv.Close()
+
+	cfg, err := config.Load(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			ConfigPath: localPath,
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() { _ = app.Close(context.Background()) }()
+
+	d, err := app.Container().Resolve[*Daemon]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := d.SwitchConfig(remoteSrv.URL + "/remote.yaml")
+	if err != nil {
+		t.Fatalf("SwitchConfig remote URL: %v", err)
+	}
+	if snap.DefaultOutbound != "rem-one" {
+		t.Fatalf("expected DefaultOutbound=rem-one, got %q", snap.DefaultOutbound)
+	}
+
+	remoteRev.Store(2)
+	if err := d.ReloadFromFile(); err != nil {
+		t.Fatalf("ReloadFromFile on cached remote URL failed: %v", err)
+	}
+	if got := d.Config().DefaultOutbound; got != "rem-two" {
+		t.Fatalf("expected refreshed DefaultOutbound=rem-two, got %q", got)
 	}
 }

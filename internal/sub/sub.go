@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"strconv"
 	"strings"
@@ -62,7 +63,9 @@ func DefaultTagPrefix(subName string) string {
 	return "sub:" + name + ":"
 }
 
-// FetchURL downloads a subscription payload from an HTTP/HTTPS URL (up to 4 MiB).
+// FetchURL downloads a subscription or config payload from an HTTP/HTTPS URL
+// (up to 4 MiB), automatically normalizing common viewer links (Google Drive,
+// Google Docs, GitHub/GitLab blob, Pastebin) to direct raw endpoints.
 // When client is nil, a direct http.Client without proxy environment lookup is used
 // and idle connections are closed before returning.
 func FetchURL(ctx context.Context, client *http.Client, rawURL string, insecure bool) ([]byte, error) {
@@ -81,6 +84,11 @@ func FetchURL(ctx context.Context, client *http.Client, rawURL string, insecure 
 		return nil, fmt.Errorf("sub: missing host in url %q", rawURL)
 	}
 
+	normalized, nerr := NormalizeShareURL(trimmed)
+	if nerr != nil {
+		return nil, fmt.Errorf("sub: %w", nerr)
+	}
+
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -89,9 +97,11 @@ func FetchURL(ctx context.Context, client *http.Client, rawURL string, insecure 
 	useClient := client
 	if useClient == nil {
 		ownTransport = newDirectHTTPTransport(insecure)
+		jar, _ := cookiejar.New(nil)
 		useClient = &http.Client{
 			Timeout:   defaultFetchTimeout,
 			Transport: ownTransport,
+			Jar:       jar,
 		}
 	} else if insecure && useClient.Transport == nil {
 		ownTransport = newDirectHTTPTransport(true)
@@ -103,25 +113,53 @@ func FetchURL(ctx context.Context, client *http.Client, rawURL string, insecure 
 		defer ownTransport.CloseIdleConnections()
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmed, nil)
+	body, finalURL, ct, err := doFetchOnce(ctx, useClient, normalized)
 	if err != nil {
-		return nil, fmt.Errorf("sub: build request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Accept", "text/plain, application/yaml, application/json")
+
+	if (isGoogleDriveHost(normalized) || isGoogleDriveHost(finalURL)) && looksLikeHTML(ct, body) {
+		if isGoogleLoginPage(finalURL, body) {
+			return nil, fmt.Errorf("sub: %q requires Google authentication (set sharing to \"Anyone with the link\")", rawURL)
+		}
+		if confirmURL, ok := extractGoogleDriveConfirmURL(finalURL, body); ok {
+			body, finalURL, ct, err = doFetchOnce(ctx, useClient, confirmURL)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if looksLikeHTML(ct, body) {
+		if isGoogleLoginPage(finalURL, body) {
+			return nil, fmt.Errorf("sub: %q requires authentication (returned login page)", rawURL)
+		}
+		return nil, fmt.Errorf("sub: %q returned HTML instead of raw config/list (ensure URL points to a shared raw file)", rawURL)
+	}
+
+	return body, nil
+}
+
+func doFetchOnce(ctx context.Context, cli *http.Client, targetURL string) (body []byte, finalURL string, contentType string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("sub: build request: %w", err)
+	}
+	req.Header.Set("Accept", "text/plain, application/yaml, application/x-yaml, application/json, */*")
 	req.Header.Set("User-Agent", "trecta/1.0")
 
-	resp, err := useClient.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("sub: fetch %q: %w", trimmed, err)
+		return nil, "", "", fmt.Errorf("sub: fetch %q: %w", targetURL, err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("sub: read response from %q: %w", trimmed, err)
+		return nil, "", "", fmt.Errorf("sub: read response from %q: %w", targetURL, err)
 	}
 	if len(body) > maxSubscriptionBytes {
-		return nil, fmt.Errorf("sub: response from %q exceeds %d bytes limit", trimmed, maxSubscriptionBytes)
+		return nil, "", "", fmt.Errorf("sub: response from %q exceeds %d bytes limit", targetURL, maxSubscriptionBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := strings.TrimSpace(string(body))
@@ -129,11 +167,15 @@ func FetchURL(ctx context.Context, client *http.Client, rawURL string, insecure 
 			snippet = snippet[:160] + "..."
 		}
 		if snippet != "" {
-			return nil, fmt.Errorf("sub: http %d from %q: %s", resp.StatusCode, trimmed, snippet)
+			return nil, "", "", fmt.Errorf("sub: http %d from %q: %s", resp.StatusCode, targetURL, snippet)
 		}
-		return nil, fmt.Errorf("sub: http %d from %q", resp.StatusCode, trimmed)
+		return nil, "", "", fmt.Errorf("sub: http %d from %q", resp.StatusCode, targetURL)
 	}
-	return body, nil
+	finalURL = targetURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	return body, finalURL, resp.Header.Get("Content-Type"), nil
 }
 
 func newDirectHTTPTransport(insecure bool) *http.Transport {

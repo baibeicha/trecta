@@ -253,6 +253,13 @@ func Load(path string) (*trectacore.Config, error) {
 	if path == "" {
 		return trectacore.DefaultConfig(), nil
 	}
+	if IsRemoteURL(path) {
+		cached, err := MaterializeRemoteConfig(context.Background(), path, nil)
+		if err != nil {
+			return nil, err
+		}
+		path = cached
+	}
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("config: stat %q: %w", path, err)
 	}

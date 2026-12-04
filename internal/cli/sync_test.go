@@ -2,6 +2,8 @@
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,5 +96,18 @@ flecta:
 	}
 	if _, err := os.Stat(dryOut); !os.IsNotExist(err) {
 		t.Fatalf("expected --dry-run not to create %s", dryOut)
+	}
+}
+
+func TestRunValidateRemoteConfigURL(t *testing.T) {
+	t.Setenv("TRECTA_CACHE_DIR", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/yaml")
+		_, _ = w.Write([]byte("trecta:\n  version: 1\n  outbounds:\n    - name: remote-node\n      type: direct\n  default_outbound: remote-node\n"))
+	}))
+	defer srv.Close()
+
+	if err := runValidate([]string{"--config", srv.URL + "/cfg.yaml"}); err != nil {
+		t.Fatalf("runValidate remote URL failed: %v", err)
 	}
 }

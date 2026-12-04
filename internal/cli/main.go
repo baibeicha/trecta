@@ -40,7 +40,7 @@ import (
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
-const version = "0.1.0-b.1"
+const version = "0.1.0-b.2"
 
 func Main() {
 	if len(os.Args) < 2 {
@@ -207,7 +207,13 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 }
 
 func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
-	resolvedPath, hasConfig := config.ResolvePath(flags.configPath)
+	resolvedPath, sourceLabel, hasConfig, err := config.ResolveSource(context.Background(), flags.configPath)
+	if err != nil {
+		return nil, err
+	}
+	if hasConfig && sourceLabel != "" && sourceLabel != resolvedPath {
+		slog.Info("loaded remote config", "url", sourceLabel, "cache", resolvedPath)
+	}
 	envPath, envCount, err := config.LoadDotEnv(flags.envPath, resolvedPath)
 	if err != nil {
 		return nil, err
@@ -341,7 +347,10 @@ func runValidate(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	resolved, ok := config.ResolvePath(*cfgPath)
+	resolved, sourceLabel, ok, err := config.ResolveSource(context.Background(), *cfgPath)
+	if err != nil {
+		return err
+	}
 	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
 		return err
 	}
@@ -355,7 +364,7 @@ func runValidate(args []string) error {
 	if _, err := config.Load(resolved); err != nil {
 		return err
 	}
-	fmt.Printf("config valid (%s)\n", resolved)
+	fmt.Printf("config valid (%s)\n", sourceLabel)
 	return nil
 }
 
@@ -446,12 +455,14 @@ func runExec(args []string) error {
 		mode = "replay"
 	}
 
-	resolved, hasConfig := config.ResolvePath(*cfgPath)
+	resolved, _, hasConfig, err := config.ResolveSource(context.Background(), *cfgPath)
+	if err != nil {
+		return err
+	}
 	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
 		return err
 	}
 	var cfg *trectacore.Config
-	var err error
 	if hasConfig {
 		cfg, err = config.Load(resolved)
 		if err != nil {
@@ -657,12 +668,14 @@ func runShare(args []string) error {
 		return enc.Encode(imported)
 	}
 
-	resolved, hasConfig := config.ResolvePath(*cfgPath)
+	resolved, _, hasConfig, err := config.ResolveSource(context.Background(), *cfgPath)
+	if err != nil {
+		return err
+	}
 	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
 		return err
 	}
 	var cfg *trectacore.Config
-	var err error
 	if hasConfig {
 		cfg, err = config.Load(resolved)
 		if err != nil {
@@ -736,7 +749,10 @@ func runShare(args []string) error {
 }
 
 func loadCLIConfig(cfgFlag, envFlag string) (string, *trectacore.Config, error) {
-	resolved, hasConfig := config.ResolvePath(cfgFlag)
+	resolved, _, hasConfig, err := config.ResolveSource(context.Background(), cfgFlag)
+	if err != nil {
+		return resolved, nil, err
+	}
 	if _, _, err := config.LoadDotEnv(envFlag, resolved); err != nil {
 		return resolved, nil, err
 	}
@@ -1041,10 +1057,22 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 	var loadTarget string
 	switch {
 	case explicitCfg != "":
-		loadTarget = explicitCfg
-		targetPath = outTarget
-		if targetPath == "" {
-			targetPath = explicitCfg
+		if config.IsRemoteURL(explicitCfg) {
+			cachedCfg, err := config.MaterializeRemoteConfig(context.Background(), explicitCfg, nil)
+			if err != nil {
+				return fmt.Errorf("load base config %q: %w", explicitCfg, err)
+			}
+			loadTarget = cachedCfg
+			targetPath = outTarget
+			if targetPath == "" {
+				targetPath = "trecta.yaml"
+			}
+		} else {
+			loadTarget = explicitCfg
+			targetPath = outTarget
+			if targetPath == "" {
+				targetPath = explicitCfg
+			}
 		}
 	case outTarget != "":
 		targetPath = outTarget

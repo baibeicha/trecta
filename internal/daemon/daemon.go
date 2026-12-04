@@ -1200,9 +1200,13 @@ func (d *Daemon) ReloadConfig(cfg *trectacore.Config) error {
 }
 
 // ReloadFromFile reloads configuration from Options.ConfigPath if configured,
-// or re-applies the active in-memory configuration.
+// refreshing remote URL configs first if applicable, or re-applies the active
+// in-memory configuration.
 func (d *Daemon) ReloadFromFile() error {
 	if d.configPath != "" {
+		if _, err := config.RefreshRemoteConfig(context.Background(), d.configPath); err != nil {
+			return err
+		}
 		explicitEnv := ""
 		if d.envExplicit {
 			explicitEnv = d.envPath
@@ -1245,7 +1249,13 @@ func (d *Daemon) SwitchConfig(targetPath string) (SettingsSnapshot, error) {
 	d.mu.Unlock()
 
 	resolvedPath := targetPath
-	if !filepath.IsAbs(resolvedPath) {
+	if config.IsRemoteURL(targetPath) {
+		cachedPath, err := config.MaterializeRemoteConfig(context.Background(), targetPath, nil)
+		if err != nil {
+			return SettingsSnapshot{}, err
+		}
+		resolvedPath = cachedPath
+	} else if !filepath.IsAbs(resolvedPath) {
 		if _, err := os.Stat(resolvedPath); err != nil {
 			matched := ""
 			for _, entry := range config.DiscoverConfigs(currentPath) {
