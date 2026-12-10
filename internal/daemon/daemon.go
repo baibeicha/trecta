@@ -890,11 +890,21 @@ func (d *Daemon) SetGroupSelected(group, member string) error {
 // BenchmarkGroup probes all members of groupName using configured probe URLs
 // and bumps ProbeVersion so subscribers refresh.
 func (d *Daemon) BenchmarkGroup(ctx context.Context, groupName string) (trectacore.GroupBenchmarkResult, error) {
+	return d.BenchmarkGroupURL(ctx, groupName, "")
+}
+
+// BenchmarkGroupURL probes all members of groupName against targetURL (falling
+// back to cfg.LatencyTest.URL when targetURL is empty).
+func (d *Daemon) BenchmarkGroupURL(ctx context.Context, groupName, targetURL string) (trectacore.GroupBenchmarkResult, error) {
 	cfg := d.Config()
 	if cfg == nil {
 		cfg = trectacore.DefaultConfig()
 	}
-	res, err := d.engine.BenchmarkGroup(ctx, groupName, cfg.LatencyTest.URL, cfg.LatencyTest.GeoURL)
+	probeURL := strings.TrimSpace(targetURL)
+	if probeURL == "" {
+		probeURL = cfg.LatencyTest.URL
+	}
+	res, err := d.engine.BenchmarkGroup(ctx, groupName, probeURL, cfg.LatencyTest.GeoURL)
 	if err != nil {
 		return res, err
 	}
@@ -2309,7 +2319,19 @@ func (d *Daemon) Routes(r *web.Router) {
 
 	r.POST("/api/v1/groups/{name}/test", func(ctx context.Context) (trectacore.GroupBenchmarkResult, error) {
 		name := pathParam(ctx, "name")
-		res, err := d.BenchmarkGroup(ctx, name)
+		targetURL := ""
+		if req := web.Request(ctx); req != nil {
+			targetURL = strings.TrimSpace(req.URL.Query().Get("url"))
+			if targetURL == "" && req.Body != nil && req.ContentLength != 0 {
+				var body struct {
+					URL string `json:"url"`
+				}
+				if err := json.NewDecoder(io.LimitReader(req.Body, 4096)).Decode(&body); err == nil {
+					targetURL = strings.TrimSpace(body.URL)
+				}
+			}
+		}
+		res, err := d.BenchmarkGroupURL(ctx, name, targetURL)
 		if err != nil {
 			return res, web.BadRequest(err.Error())
 		}
