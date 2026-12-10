@@ -41,8 +41,15 @@ type Bundle struct {
 	Links        []LinkItem `json:"links"`
 }
 
-// BuildBundle constructs a complete sharing bundle for cfg, adminAddr, and external host.
+// BuildBundle constructs a complete sharing bundle for cfg, adminAddr, and external host
+// with secrets redacted.
 func BuildBundle(cfg *trectacore.Config, adminAddr, host string) Bundle {
+	return BuildBundleWithOptions(cfg, adminAddr, host, false)
+}
+
+// BuildBundleWithOptions constructs a sharing bundle for cfg, adminAddr, and external host,
+// optionally embedding credentials in ConfigURI when includeSecrets is true.
+func BuildBundleWithOptions(cfg *trectacore.Config, adminAddr, host string, includeSecrets bool) Bundle {
 	if cfg == nil {
 		cfg = trectacore.DefaultConfig()
 	}
@@ -71,7 +78,7 @@ func BuildBundle(cfg *trectacore.Config, adminAddr, host string) Bundle {
 		}
 	}
 
-	cfgURI, _ := ExportConfigURI(cfg, false)
+	cfgURI, _ := ExportConfigURI(cfg, includeSecrets)
 
 	return Bundle{
 		Host:         proxyHost,

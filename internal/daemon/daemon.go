@@ -2200,14 +2200,18 @@ func (d *Daemon) Routes(r *web.Router) {
 	r.GET("/api/v1/share", func(ctx context.Context) (share.Bundle, error) {
 		req := web.Request(ctx)
 		var host, adminHost string
+		includeCreds := false
 		if req != nil {
 			adminHost = req.Host
-			host = strings.TrimSpace(req.URL.Query().Get("host"))
+			q := req.URL.Query()
+			host = strings.TrimSpace(q.Get("host"))
 			if host == "" {
 				host = extractHostFromTarget(req.Host)
 			}
+			rawCreds := strings.TrimSpace(strings.ToLower(q.Get("include_creds")))
+			includeCreds = rawCreds == "1" || rawCreds == "true" || rawCreds == "yes"
 		}
-		return share.BuildBundle(d.Config(), adminHost, host), nil
+		return share.BuildBundleWithOptions(d.Config(), adminHost, host, includeCreds), nil
 	})
 
 	r.GET("/api/v1/probe", func(context.Context) (ProbeOverview, error) {
