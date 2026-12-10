@@ -33,6 +33,7 @@ import (
 	"github.com/baibeicha/trecta/internal/autostart"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
+	"github.com/baibeicha/trecta/internal/egress"
 	"github.com/baibeicha/trecta/internal/geomgr"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sub"
@@ -65,6 +66,7 @@ type Options struct {
 	VCRMode          string
 	VCRDB            string
 	AutostartManager *autostart.Manager
+	AdminToken       string
 	ShutdownToken    string
 	ShutdownFunc     func()
 	LogBuffer        *fgui.LogBuffer
@@ -232,6 +234,7 @@ type Daemon struct {
 	runCtx           context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
+	adminToken       string
 	shutdownToken    string
 	shutdownFn       func()
 	logBuf           *fgui.LogBuffer
@@ -299,15 +302,38 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 	reg := trectacore.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 	engOpts = append(engOpts, trectacore.WithTransportRegistry(reg))
+	if strings.TrimSpace(cfg.ControlAPIAddr) == "" && strings.TrimSpace(opts.AdminAddr) != "" {
+		cfg.ControlAPIAddr = strings.TrimSpace(opts.AdminAddr)
+	}
 	var vcrStore corevcr.Store
 	if cfg.VCR.DBPath != "" && cfg.VCR.Mode != "" && !strings.EqualFold(cfg.VCR.Mode, "off") {
 		sq, err := ivcr.OpenSQLite(context.Background(), cfg.VCR.DBPath)
 		if err != nil {
 			return nil, fmt.Errorf("daemon: open vcr sqlite: %w", err)
 		}
-		vcrStore = sq
-		engOpts = append(engOpts, trectacore.WithVCRStore(sq))
+		vcrStore = corevcr.NewRedactingStore(sq)
+		engOpts = append(engOpts, trectacore.WithVCRStore(vcrStore))
 	}
+	inReg := trectacore.DefaultInboundRegistry()
+	xtransports.RegisterInboundAll(inReg)
+	var egressOpts []egress.Option
+	if vcrStore != nil {
+		egressOpts = append(egressOpts, func(gc *egress.GatewayConfig) {
+			gc.VCRStore = vcrStore
+			gc.VCRMode = corevcr.Mode(strings.ToLower(strings.TrimSpace(cfg.VCR.Mode)))
+		})
+	}
+	if opts.Metrics != nil {
+		egressOpts = append(egressOpts, func(gc *egress.GatewayConfig) {
+			if tel, err := egress.NewTelemetry(egress.TelemetryConfig{
+				Metrics: opts.Metrics,
+			}); err == nil {
+				gc.Telemetry = tel
+			}
+		})
+	}
+	egress.RegisterInbound(inReg, egressOpts...)
+	engOpts = append(engOpts, trectacore.WithInboundRegistry(inReg))
 	if cfg.MITM.Enabled {
 		caObj, err := ca.LoadOrCreate(cfg.MITM.CertPath, cfg.MITM.KeyPath)
 		if err != nil {
@@ -350,6 +376,7 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		latencies:     make(map[string]trectacore.ProbeResult),
 		subStatuses:   syncSubStatuses(nil, cfg.Subscriptions),
 		subWakeCh:     make(chan struct{}, 1),
+		adminToken:    strings.TrimSpace(opts.AdminToken),
 		shutdownToken: opts.ShutdownToken,
 		shutdownFn:    opts.ShutdownFunc,
 		logBuf:        opts.LogBuffer,
@@ -1550,9 +1577,15 @@ func (d *Daemon) Init(ctx context.Context) error {
 	cfg := d.cfg
 	d.mu.Unlock()
 
-	for _, ln := range listeners {
-		d.serveListener(ln)
-		d.log.Info("trecta listener started", "addr", ln.Addr().String())
+	for i, ln := range listeners {
+		var lcfg trectacore.ListenerConfig
+		if cfg != nil && i < len(cfg.Listeners) && strings.TrimSpace(cfg.Listeners[i].Listen) != "" {
+			lcfg = cfg.Listeners[i]
+		} else {
+			lcfg = trectacore.ListenerConfig{Name: fmt.Sprintf("listener-%d", i+1), Type: "mixed", Listen: ln.Addr().String()}
+		}
+		d.serveListenerConfig(lcfg, ln)
+		d.log.Info("trecta listener started", "addr", ln.Addr().String(), "type", lcfg.Type)
 	}
 
 	d.wg.Add(1)
@@ -1595,14 +1628,14 @@ func (d *Daemon) Init(ctx context.Context) error {
 	return nil
 }
 
-func (d *Daemon) serveListener(ln net.Listener) {
+func (d *Daemon) serveListenerConfig(lcfg trectacore.ListenerConfig, ln net.Listener) {
 	d.wg.Add(1)
-	go func(l net.Listener) {
+	go func(cfg trectacore.ListenerConfig, l net.Listener) {
 		defer d.wg.Done()
-		if err := d.engine.Serve(l); err != nil && !errors.Is(err, net.ErrClosed) {
-			d.log.Error("proxy server exited with error", "addr", l.Addr().String(), "err", err)
+		if err := d.engine.ServeListener(cfg, l); err != nil && !errors.Is(err, net.ErrClosed) {
+			d.log.Error("proxy server exited with error", "addr", l.Addr().String(), "type", cfg.Type, "err", err)
 		}
-	}(ln)
+	}(lcfg, ln)
 }
 
 func (d *Daemon) rebindListeners(newAddrs []string) error {
@@ -1622,15 +1655,22 @@ func (d *Daemon) rebindListeners(newAddrs []string) error {
 	oldListeners := d.listeners
 	d.listeners = newListeners
 	d.listenAddrs = append([]string(nil), newAddrs...)
+	cfg := d.cfg
 	d.mu.Unlock()
 	d.configVer.Add(1)
 
 	for _, oldLn := range oldListeners {
 		_ = oldLn.Close()
 	}
-	for _, ln := range newListeners {
-		d.serveListener(ln)
-		d.log.Info("trecta listener bound", "addr", ln.Addr().String())
+	for i, ln := range newListeners {
+		var lcfg trectacore.ListenerConfig
+		if cfg != nil && i < len(cfg.Listeners) {
+			lcfg = cfg.Listeners[i]
+		} else {
+			lcfg = trectacore.ListenerConfig{Name: fmt.Sprintf("listener-%d", i+1), Type: "mixed", Listen: ln.Addr().String()}
+		}
+		d.serveListenerConfig(lcfg, ln)
+		d.log.Info("trecta listener bound", "addr", ln.Addr().String(), "type", lcfg.Type)
 	}
 	return nil
 }
@@ -1902,8 +1942,32 @@ func toHealthItem(name string, err error) HealthCheckItem {
 	return HealthCheckItem{Name: name, OK: true}
 }
 
+func (d *Daemon) adminAuthMiddleware() web.Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if d.adminToken != "" && (strings.HasPrefix(r.URL.Path, "/api/v1/") || r.URL.Path == "/api/v1") {
+				token := strings.TrimSpace(r.Header.Get("X-Trecta-Token"))
+				if token == "" {
+					auth := strings.TrimSpace(r.Header.Get("Authorization"))
+					if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+						token = strings.TrimSpace(auth[7:])
+					}
+				}
+				if subtle.ConstantTimeCompare([]byte(token), []byte(d.adminToken)) != 1 {
+					web.WriteError(w, r, web.Unauthorized("missing or invalid admin token"))
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 // Routes registers the Control API endpoints on the flecta web router.
 func (d *Daemon) Routes(r *web.Router) {
+	if d.adminToken != "" {
+		r.Use(d.adminAuthMiddleware())
+	}
 	r.GET("/api/v1/status", func(context.Context) (trectacore.StatsSnapshot, error) {
 		return d.engine.Snapshot(), nil
 	})

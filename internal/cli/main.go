@@ -156,6 +156,16 @@ func Main() {
 			fmt.Fprintf(os.Stderr, "geo failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "keygen":
+		if err := runKeygen(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "server":
+		if err := runServer(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "server failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "version", "-v", "--version":
 		fmt.Printf("trecta %s\n", version)
 	case "-h", "--help", "help":
@@ -172,6 +182,7 @@ type daemonFlags struct {
 	envPath       string
 	listenAddr    string
 	adminAddr     string
+	adminToken    string
 	allowLocal    bool
 	sysProxy      bool
 	tun           bool
@@ -195,6 +206,7 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	envPath := fs.String("env", "", "path to .env file (auto-discovers .env in working or config directory)")
 	listenAddr := fs.String("listen", "127.0.0.1:8080", "proxy listen address")
 	adminAddr := fs.String("admin", "127.0.0.1:9091", "Control API / flecta HTTP listen address")
+	adminToken := fs.String("admin-token", "", "Admin API auth token (or set TRECTA_ADMIN_TOKEN)")
 	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32 (dev only)")
 	sysProxyFlag := fs.Bool("sysproxy", false, "enable OS system proxy on start and restore on exit")
 	tunFlag := fs.Bool("tun", false, "enable TUN virtual network adapter (requires admin/Wintun)")
@@ -213,11 +225,16 @@ func parseDaemonFlags(name string, args []string) (daemonFlags, error) {
 	if err := fs.Parse(args); err != nil {
 		return daemonFlags{}, err
 	}
+	token := strings.TrimSpace(*adminToken)
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_TOKEN"))
+	}
 	out := daemonFlags{
 		configPath: *cfgPath,
 		envPath:    *envPath,
 		listenAddr: *listenAddr,
 		adminAddr:  *adminAddr,
+		adminToken: token,
 		allowLocal: *allowLocal,
 		sysProxy:   *sysProxyFlag,
 		tun:        *tunFlag,
@@ -293,6 +310,10 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 	if flags.adminSet || !hasConfig {
 		opts = append(opts, flecta.Set("flecta.http.addr", flags.adminAddr))
 	}
+	effectiveAdmin, tlsEnabled := resolveAdminAddrAndTLS(flags, cfg, resolvedPath, hasConfig)
+	if !isLoopbackListenAddr(effectiveAdmin) && flags.adminToken == "" && !tlsEnabled {
+		return nil, fmt.Errorf("refusing to bind Control API to non-loopback address %q without --admin-token (or TRECTA_ADMIN_TOKEN) or flecta.http.tls", effectiveAdmin)
+	}
 	adminOpt := ""
 	if flags.adminSet {
 		adminOpt = flags.adminAddr
@@ -302,6 +323,7 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 			ListenAddr:     listenAddr,
 			ListenOverride: flags.listenSet,
 			AdminAddr:      adminOpt,
+			AdminToken:     flags.adminToken,
 			ConfigPath:     resolvedPath,
 			EnvPath:        envPath,
 			EnvExplicit:    flags.envPath != "",
@@ -1930,6 +1952,8 @@ Commands:
   configs     List discovered configuration files (* = active)
   switch      Hot-switch the running daemon to another config file
   geo         Inspect, update, or test GeoIP/GeoSite databases (status|update|test)
+  keygen      Generate cryptographic keys and IDs (reality)
+  server      Bootstrap server configs and client share URIs (init)
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 
