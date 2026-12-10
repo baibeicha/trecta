@@ -94,6 +94,38 @@ func SaveRoutesOverride(configPath string, ov RoutesOverride) error {
 	return os.Rename(tmp, path)
 }
 
+// ReconcileOverrideAfterSync keeps any sidecar .routes.json consistent with a
+// newly synced YAML file: --fresh removes the stale sidecar completely, while a
+// merge sync clears stale outbounds (and optionally rules/profiles) so synced
+// YAML entries are not shadowed by old secret-stripped sidecar records.
+func ReconcileOverrideAfterSync(configPath string, fresh, updatedRules bool) error {
+	path := OverridePath(configPath)
+	if fresh {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("config: read override %q: %w", path, err)
+	}
+	var ov RoutesOverride
+	if err := json.Unmarshal(data, &ov); err != nil {
+		return fmt.Errorf("config: parse override %q: %w", path, err)
+	}
+	ov.Outbounds = nil
+	if updatedRules {
+		ov.RouteGroups = nil
+		ov.RuleProfiles = nil
+		ov.ActiveRuleProfile = ""
+	}
+	return SaveRoutesOverride(configPath, ov)
+}
+
 // ConfigEntry describes a discovered trecta configuration file.
 type ConfigEntry struct {
 	Name   string `json:"name"`
@@ -305,29 +337,12 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 	if ov.Mode != "" {
 		cfg.Mode = ov.Mode
 	}
-	if ov.DefaultOutbound != "" {
-		cfg.DefaultOutbound = ov.DefaultOutbound
-	}
-	if ov.SSRF != nil {
-		cfg.SSRF = *ov.SSRF
-	}
-	if ov.Routes != nil {
-		cfg.Routes = ov.Routes
-	}
-	if ov.RouteGroups != nil {
-		cfg.RouteGroups = ov.RouteGroups
-	}
-	if ov.RuleProfiles != nil {
-		cfg.RuleProfiles = ov.RuleProfiles
-	}
-	if ov.ActiveRuleProfile != "" {
-		cfg.ActiveRuleProfile = ov.ActiveRuleProfile
-	}
 	if len(ov.Outbounds) > 0 {
 		existing := make(map[string]trectacore.OutboundConfig, len(cfg.Outbounds))
 		for _, ob := range cfg.Outbounds {
 			existing[ob.Name] = ob
 		}
+		staleSecretless := false
 		merged := make([]trectacore.OutboundConfig, len(ov.Outbounds))
 		for i, ob := range ov.Outbounds {
 			if prev, ok := existing[ob.Name]; ok {
@@ -349,10 +364,39 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 				if ob.UUID == "" {
 					ob.UUID = prev.UUID
 				}
+			} else if outboundMissingStrippedSecret(ob) {
+				staleSecretless = true
 			}
 			merged[i] = ob
 		}
-		cfg.Outbounds = merged
+		if staleSecretless {
+			// Sidecar outbounds belong to an older YAML whose secret-bearing nodes
+			// were replaced; preserve YAML outbounds and only re-apply valid pool selections.
+			applySafePoolSelections(cfg.Outbounds, ov.Outbounds, existing)
+			ov.Outbounds = nil
+		} else {
+			cfg.Outbounds = merged
+		}
+	}
+
+	activeOutbounds := buildOutboundNameSet(cfg.Outbounds)
+	if ov.DefaultOutbound != "" && outboundExists(activeOutbounds, ov.DefaultOutbound) {
+		cfg.DefaultOutbound = ov.DefaultOutbound
+	}
+	if ov.SSRF != nil {
+		cfg.SSRF = *ov.SSRF
+	}
+	if ov.Routes != nil {
+		cfg.Routes = filterValidRoutes(ov.Routes, activeOutbounds)
+	}
+	if ov.RouteGroups != nil {
+		cfg.RouteGroups = ov.RouteGroups
+	}
+	if ov.RuleProfiles != nil {
+		cfg.RuleProfiles = ov.RuleProfiles
+	}
+	if ov.ActiveRuleProfile != "" {
+		cfg.ActiveRuleProfile = ov.ActiveRuleProfile
 	}
 	if ov.Geo != nil {
 		geoCopy := *ov.Geo
@@ -399,6 +443,85 @@ func applyRoutesOverride(configPath string, cfg *trectacore.Config) error {
 		cfg.Subscriptions = ov.Subscriptions
 	}
 	return nil
+}
+
+func outboundMissingStrippedSecret(ob trectacore.OutboundConfig) bool {
+	typ := strings.ToLower(strings.TrimSpace(ob.Type))
+	method := strings.ToLower(strings.TrimSpace(ob.Method))
+	switch typ {
+	case "shadowsocks", "ss":
+		if strings.HasPrefix(method, "2022-blake3-") {
+			return strings.TrimSpace(ob.PreSharedKey) == "" && strings.TrimSpace(ob.Password) == ""
+		}
+		return ob.Password == ""
+	case "ss2022":
+		return strings.TrimSpace(ob.PreSharedKey) == "" && strings.TrimSpace(ob.Password) == ""
+	case "trojan":
+		return ob.Password == ""
+	case "vless", "vless-reality", "reality":
+		return strings.TrimSpace(ob.UUID) == ""
+	case "wireguard", "wg":
+		return strings.TrimSpace(ob.PrivateKey) == ""
+	default:
+		return false
+	}
+}
+
+func buildOutboundNameSet(outbounds []trectacore.OutboundConfig) map[string]struct{} {
+	set := make(map[string]struct{}, len(outbounds)+2)
+	set["direct"] = struct{}{}
+	set["block"] = struct{}{}
+	for _, ob := range outbounds {
+		if name := strings.TrimSpace(ob.Name); name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	return set
+}
+
+func outboundExists(set map[string]struct{}, name string) bool {
+	_, ok := set[strings.TrimSpace(name)]
+	return ok
+}
+
+func applySafePoolSelections(dst []trectacore.OutboundConfig, ovOutbounds []trectacore.OutboundConfig, existing map[string]trectacore.OutboundConfig) {
+	selectedByPool := make(map[string]string)
+	for _, ob := range ovOutbounds {
+		if strings.EqualFold(strings.TrimSpace(ob.Type), "pool") && ob.Pool != nil {
+			if sel := strings.TrimSpace(ob.Pool.Selected); sel != "" {
+				selectedByPool[ob.Name] = sel
+			}
+		}
+	}
+	if len(selectedByPool) == 0 {
+		return
+	}
+	for i := range dst {
+		if !strings.EqualFold(strings.TrimSpace(dst[i].Type), "pool") || dst[i].Pool == nil {
+			continue
+		}
+		sel, ok := selectedByPool[dst[i].Name]
+		if !ok {
+			continue
+		}
+		if _, exists := existing[sel]; exists || slices.Contains(dst[i].Pool.Members, sel) {
+			dst[i].Pool.Selected = sel
+		}
+	}
+}
+
+func filterValidRoutes(routes []trectacore.RouteConfig, validOutbounds map[string]struct{}) []trectacore.RouteConfig {
+	out := make([]trectacore.RouteConfig, 0, len(routes))
+	for _, r := range routes {
+		if !outboundExists(validOutbounds, r.Outbound) {
+			continue
+		}
+		if r.Next != "" && !outboundExists(validOutbounds, r.Next) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // LoadDiagramLayout reads any saved diagram card coordinates from the sidecar override file.

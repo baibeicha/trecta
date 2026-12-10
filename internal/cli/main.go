@@ -38,6 +38,7 @@ import (
 	"github.com/baibeicha/trecta/internal/tui"
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/geo"
 	"github.com/baibeicha/trectacore/tun"
 	"github.com/baibeicha/trectacore/xtransports"
 )
@@ -620,7 +621,7 @@ func runValidate(args []string) error {
 	if !ok {
 		cfg := trectacore.DefaultConfig()
 		geomgr.ApplyDefaultGeoPaths(cfg)
-		if err := cfg.Validate(); err != nil {
+		if err := validateEngineConfig(cfg); err != nil {
 			return err
 		}
 		fmt.Println("config valid (default)")
@@ -631,7 +632,34 @@ func runValidate(args []string) error {
 		return err
 	}
 	geomgr.ApplyDefaultGeoPaths(cfg)
+	if err := validateEngineConfig(cfg); err != nil {
+		return err
+	}
 	fmt.Printf("config valid (%s)\n", sourceLabel)
+	return nil
+}
+
+func validateEngineConfig(cfg *trectacore.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	reg := trectacore.DefaultRegistry()
+	xtransports.RegisterAll(reg)
+	builtinGeo, err := geo.Load(geo.Options{
+		DisableBuiltinFallback: cfg.Geo.DisableBuiltinFallback,
+	})
+	if err != nil {
+		return err
+	}
+	eng, err := trectacore.New(
+		cfg,
+		trectacore.WithTransportRegistry(reg),
+		trectacore.WithGeoMatcher(builtinGeo),
+	)
+	if err != nil {
+		return err
+	}
+	_ = eng.Shutdown(context.Background())
 	return nil
 }
 
@@ -1437,6 +1465,11 @@ func runSyncToWriter(args []string, outW io.Writer) error {
 		DryRun:     *dryRun,
 	}); err != nil {
 		return err
+	}
+	if !*dryRun {
+		if err := config.ReconcileOverrideAfterSync(targetPath, *fresh, customRules != nil); err != nil {
+			return err
+		}
 	}
 
 	fmt.Fprintln(outW, "Sources:")

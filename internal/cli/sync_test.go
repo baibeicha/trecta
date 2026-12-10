@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/baibeicha/trecta/internal/config"
+	"github.com/baibeicha/trectacore"
 )
 
 func TestRunSyncAndImportDelegation(t *testing.T) {
@@ -250,6 +251,80 @@ func TestRunGeoStatusUpdateAndTest(t *testing.T) {
 	}
 	if err := runValidate([]string{"--config", cfgPath}); err != nil {
 		t.Fatalf("runValidate should not fail with broken cache file: %v", err)
+	}
+}
+
+func TestRunSyncReconcilesRoutesOverrideAndValidateCatchesEmptySecret(t *testing.T) {
+	dir := t.TempDir()
+	feedPath := filepath.Join(dir, "nodes.txt")
+	if err := os.WriteFile(feedPath, []byte("ss://YWVzLTI1Ni1nY206ZnJlc2hwYXNz@198.51.100.11:8388#SS-New\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgPath := filepath.Join(dir, "trecta-best.yaml")
+	baseYAML := `trecta:
+  version: 1
+  outbounds:
+    - name: direct
+      type: direct
+  default_outbound: direct
+`
+	if err := os.WriteFile(cfgPath, []byte(baseYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	staleOv := config.RoutesOverride{
+		Outbounds: []trectacore.OutboundConfig{
+			{Name: "pub:stale-ss", Type: "shadowsocks", Addr: "198.51.100.99:8388", Method: "aes-256-gcm", Password: "stripped"},
+		},
+		TUN: &trectacore.TUNConfig{Enabled: true},
+	}
+	if err := config.SaveRoutesOverride(cfgPath, staleOv); err != nil {
+		t.Fatalf("SaveRoutesOverride: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := runSyncToWriter([]string{"--config", cfgPath, "--no-check", feedPath}, &buf); err != nil {
+		t.Fatalf("merge sync failed: %v", err)
+	}
+
+	loadedMerge, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load after merge sync: %v", err)
+	}
+	if !loadedMerge.TUN.Enabled {
+		t.Fatalf("expected TUN.Enabled=true preserved after non-fresh sync")
+	}
+	if err := validateEngineConfig(loadedMerge); err != nil {
+		t.Fatalf("validateEngineConfig after merge sync failed: %v", err)
+	}
+
+	// Verify --fresh removes the sidecar .routes.json completely.
+	var freshBuf bytes.Buffer
+	if err := runSyncToWriter([]string{"--fresh", "--no-check", "--out", cfgPath, feedPath}, &freshBuf); err != nil {
+		t.Fatalf("fresh sync failed: %v", err)
+	}
+	if _, err := os.Stat(config.OverridePath(cfgPath)); !os.IsNotExist(err) {
+		t.Fatalf("expected --fresh sync to remove stale %s, stat err=%v", config.OverridePath(cfgPath), err)
+	}
+
+	// Verify runValidate rejects broken outbounds (e.g. shadowsocks empty password).
+	badCfgPath := filepath.Join(dir, "bad.yaml")
+	badYAML := `trecta:
+  version: 1
+  default_outbound: bad-ss
+  outbounds:
+    - name: bad-ss
+      type: shadowsocks
+      addr: "198.51.100.11:8388"
+      method: aes-256-gcm
+`
+	if err := os.WriteFile(badCfgPath, []byte(badYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = runValidate([]string{"--config", badCfgPath})
+	if err == nil || !strings.Contains(err.Error(), "empty password") {
+		t.Fatalf("expected runValidate to fail with empty password, got %v", err)
 	}
 }
 

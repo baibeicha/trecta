@@ -225,3 +225,80 @@ func TestRoutesOverrideSettingsFields(t *testing.T) {
 		t.Fatalf("expected YAML secret preserved, got %+v", loaded.Outbounds)
 	}
 }
+
+func TestRoutesOverrideStaleSecretlessOutboundsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "trecta-best.yaml")
+
+	oldOv := RoutesOverride{
+		Mode:            "rule",
+		DefaultOutbound: "removed-default",
+		Routes: []trectacore.RouteConfig{
+			{Match: trectacore.MatchRule{Subjects: []string{"socks"}}, Outbound: "removed-socks"},
+			{Match: trectacore.MatchRule{DomainSuffix: []string{".internal"}}, Outbound: "direct"},
+		},
+		Outbounds: []trectacore.OutboundConfig{
+			{Name: "removed-ss", Type: "shadowsocks", Addr: "1.2.3.4:19999", Method: "aes-256-gcm", Password: "old-secret-stripped"},
+			{Name: "Auto-Best", Type: "pool", Pool: &trectacore.PoolConfig{Strategy: "url-test", Selected: "new-ss", Members: []string{"removed-ss"}}},
+		},
+		TUN: &trectacore.TUNConfig{Enabled: true},
+	}
+	if err := SaveRoutesOverride(cfgPath, oldOv); err != nil {
+		t.Fatalf("SaveRoutesOverride: %v", err)
+	}
+
+	freshYAML := `trecta:
+  version: 1
+  mode: rule
+  default_outbound: Auto-Best
+  outbounds:
+    - name: direct
+      type: direct
+    - name: new-ss
+      type: shadowsocks
+      addr: "5.6.7.8:19999"
+      method: aes-256-gcm
+      password: "fresh-secret-password"
+    - name: Auto-Best
+      type: pool
+      pool:
+        strategy: url-test
+        members:
+          - new-ss
+`
+	if err := os.WriteFile(cfgPath, []byte(freshYAML), 0o600); err != nil {
+		t.Fatalf("write trecta-best.yaml: %v", err)
+	}
+
+	loaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load after YAML replacement: %v", err)
+	}
+	if !loaded.TUN.Enabled {
+		t.Fatalf("expected TUN.Enabled=true preserved from sidecar")
+	}
+	if loaded.DefaultOutbound != "Auto-Best" {
+		t.Fatalf("expected valid YAML DefaultOutbound=Auto-Best preserved over dangling override, got %q", loaded.DefaultOutbound)
+	}
+	if len(loaded.Routes) != 1 || loaded.Routes[0].Outbound != "direct" {
+		t.Fatalf("expected dangling override route dropped and valid route kept, got %+v", loaded.Routes)
+	}
+	var foundNewSS *trectacore.OutboundConfig
+	var foundPool *trectacore.OutboundConfig
+	for i := range loaded.Outbounds {
+		switch loaded.Outbounds[i].Name {
+		case "removed-ss":
+			t.Fatalf("stale secretless outbound should not be restored from sidecar")
+		case "new-ss":
+			foundNewSS = &loaded.Outbounds[i]
+		case "Auto-Best":
+			foundPool = &loaded.Outbounds[i]
+		}
+	}
+	if foundNewSS == nil || foundNewSS.Password != "fresh-secret-password" {
+		t.Fatalf("expected new-ss outbound with password intact, got %+v", foundNewSS)
+	}
+	if foundPool == nil || foundPool.Pool == nil || foundPool.Pool.Selected != "new-ss" {
+		t.Fatalf("expected safe pool.Selected=new-ss preserved, got %+v", foundPool)
+	}
+}
