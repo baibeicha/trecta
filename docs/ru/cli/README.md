@@ -1,6 +1,6 @@
 # Справочник CLI trecta
 
-`trecta` — модульный прокси-демон, TUI-монитор и шлюз исходящего трафика на базе `trectacore` и `flecta`.
+`trecta` — модульный прокси-демон и TUI-монитор на базе `trectacore` и `flecta`. В репозитории также поставляется `trecta-server` (`cmd/trecta-server`) — облегчённый headless VPS прокси-сервер без зависимостей TUI, SQLite и клиентских модулей (см. [Headless VPS-сервер (`trecta-server`)](#headless-vps-сервер-trecta-server)). Корпоративный шлюз исходящего трафика (`internal/egress`) вынесен в отдельный репозиторий `trecta-egress`.
 
 ## Общий синтаксис
 
@@ -19,6 +19,7 @@ trecta <команда> [флаги]
 - `--env <path>`: Путь к файлу `.env` (автопоиск `.env` в рабочей директории или директории конфига).
 - `--listen <addr>`: Адрес прокси-слушателя (по умолчанию `127.0.0.1:8080`).
 - `--admin <addr>`: Адрес Control API / flecta HTTP (по умолчанию `127.0.0.1:9091`).
+- `--admin-token <token>`: Токен аутентификации Control API (или переменная `TRECTA_ADMIN_TOKEN`). Обязателен при привязке `--admin` к не-loopback адресу без `flecta.http.tls`.
 - `--allow-local`: Разрешить проксирование на `127.0.0.1/32` (по умолчанию `false`, только для разработки).
 - `--sysproxy`: Включить системный прокси ОС при старте и восстановить при выходе (по умолчанию `false`).
 - `--tun`: Включить виртуальный сетевой адаптер TUN (требуются права администратора/Wintun или `CAP_NET_ADMIN`, по умолчанию `false`).
@@ -312,3 +313,88 @@ trecta geo test google.com
 ### `version`
 
 Вывод версии `trecta` (`version`, `-v`, `--version`).
+
+---
+
+## Headless VPS-сервер (`trecta-server`)
+
+`trecta-server` (`cmd/trecta-server`) — облегчённый headless-бинарник для развёртывания на VPS без TUI, SQLite и десктопных клиентских зависимостей. Инструкции по Docker, Docker Compose и `systemd` см. в [`deploy/README.md`](../../../deploy/README.md).
+
+```text
+trecta-server <команда> [флаги]
+```
+
+### `trecta-server serve`
+
+Запуск headless VPS прокси-слушателей и HTTP-эндпоинтов администрирования/здоровья (`/healthz`, `/readyz`, `/metrics`, `POST /api/v1/reload`).
+
+Флаги:
+- `--config <path>`: Путь к YAML/JSON-конфигурации или удалённому URL (по умолчанию автопоиск `trecta.yaml` / `config.yaml`).
+- `--env <path>`: Путь к файлу `.env` (автопоиск `.env` в рабочей директории или каталоге конфига).
+- `--listen <addr>`: Переопределение адреса прокси-слушателя (по умолчанию `:443`).
+- `--admin <addr>`: Адрес Control API / `flecta` HTTP (по умолчанию `127.0.0.1:9091`).
+- `--admin-token <token>`: Токен аутентификации Admin API (или переменная `TRECTA_ADMIN_TOKEN`). Передаётся через `X-Trecta-Token` или `Authorization: Bearer <token>`.
+- `--allow-local`: Разрешить проксирование на `127.0.0.1/32` (по умолчанию `false`, только для разработки).
+
+> [!IMPORTANT]
+> `trecta-server serve` отклоняет запуск при привязке `--admin` (или `flecta.http.addr` / `control_api_addr`) к не-loopback адресу, если не задан `--admin-token` / `TRECTA_ADMIN_TOKEN` или не включён TLS через `flecta.http.tls` (`tls: true`, `tls.enabled: true` или `tls_cert` + `tls_key`).
+
+Примеры:
+```bash
+trecta-server serve --config trecta-server.yaml
+TRECTA_ADMIN_TOKEN=secret trecta-server serve --config trecta-server.yaml --admin 0.0.0.0:9091
+```
+
+### `trecta-server validate`
+
+Проверка корректности YAML/JSON-конфигурации `trecta-server` (включая удалённые URL и подстановку `.env`).
+
+Флаги:
+- `--config <path>`: Путь к YAML/JSON-файлу конфигурации.
+- `--env <path>`: Путь к файлу `.env` (автопоиск `.env`, если не указан).
+
+### `trecta-server keygen reality`
+
+Генерация пары ключей REALITY X25519, UUIDv4 и hex ShortID.
+
+Флаги:
+- `--short-ids <n>`: Количество 8-байтовых hex ShortID (по умолчанию `2`).
+- `--json`: Вывод в формате JSON (по умолчанию `false`).
+
+Примеры:
+```bash
+trecta-server keygen reality
+trecta-server keygen reality --short-ids 4 --json
+```
+
+### `trecta-server server init`
+
+Генерация конфигурации VPS-сервера (`trecta-server.yaml`) и клиентских share URI (с опциональным Unicode QR-кодом).
+
+Флаги:
+- `--mode <mode>`: Режим сервера (поддерживается `vps`, по умолчанию `vps`).
+- `--preset <preset>`: Пресет слушателей VPS (`all|reality|trojan|ss2022|https-proxy|mixed`, по умолчанию `all`).
+- `--host <host>`: Публичный IP или домен сервера (по умолчанию `example.com`).
+- `--listen <addr>`: Адрес основного слушателя (по умолчанию `:443`).
+- `--dest <host:port>`: Целевой адрес fallback для REALITY (по умолчанию `www.microsoft.com:443`).
+- `--sni <name>`: Server Name (SNI) для REALITY (по умолчанию `www.microsoft.com`).
+- `--out <path>`: Путь для записи YAML (по умолчанию `trecta-server.yaml`; `-` для вывода в stdout).
+- `--stdout`: Вывести YAML в stdout вместо записи в файл (по умолчанию `false`).
+- `--qr`: Вывести Unicode QR-код для основного share URI (по умолчанию `true`).
+
+Примеры:
+```bash
+# Полный набор VPS (:443 VLESS+REALITY, :8443 Trojan, :8388 SS2022)
+trecta-server server init --mode vps --host your-vps-ip-or-domain
+
+# Отдельные пресеты слушателей
+trecta-server server init --mode vps --preset reality --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset trojan --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset ss2022 --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset https-proxy --listen :8443
+trecta-server server init --mode vps --preset mixed --listen :1080
+```
+
+### `trecta-server version` / `help`
+
+Вывод версии `trecta-server` (`version`, `-v`, `--version`) или справки (`help`, `-h`, `--help`).

@@ -2,7 +2,7 @@
 
 Import path: `github.com/baibeicha/trecta/internal/config`
 
-Loads `trecta` and `flecta` configuration from YAML/JSON files and remote URLs, manages `.env` loading, sidecar `.routes.json` overrides, and AST-preserving YAML merges.
+Loads `trecta` and `flecta` configuration from YAML/JSON files and remote URLs, resolves Control/Admin API address and TLS state (`admin.go`), manages `.env` loading, sidecar `.routes.json` overrides, and AST-preserving YAML merges.
 
 ## Constants
 
@@ -25,6 +25,7 @@ Loads `trecta` and `flecta` configuration from YAML/JSON files and remote URLs, 
 
 - `DiscoverConfigs(activePath string) []ConfigEntry`: Scans candidate directories non-recursively for `trecta` config files.
 - `FlectaOptions(configPath string) []flecta.Option`: Returns `flecta.New` options for `configPath`.
+- `IsLoopbackListenAddr(addr string) bool`: Reports whether `addr` binds strictly to a loopback host (`localhost` or loopback IP).
 - `IsRemoteURL(path string) bool`: Reports whether `path` is an HTTP or HTTPS URL.
 - `Load(path string) (*trectacore.Config, error)`: Reads and validates `*trectacore.Config` from `path` (or `trectacore.DefaultConfig()` if empty).
 - `LoadDiagramLayout(configPath string) map[string]DiagramNodePos`: Reads saved diagram coordinates from the sidecar override file.
@@ -37,6 +38,7 @@ Loads `trecta` and `flecta` configuration from YAML/JSON files and remote URLs, 
 - `RefreshRemoteConfig(ctx context.Context, localPath string) (bool, error)`: Re-downloads `localPath` from its saved `.source` URL if remote.
 - `RemoteSourceURL(localPath string) string`: Returns the original `http(s)` URL for a cached config, or `""`.
 - `RenderMergedYAML(targetPath string, result *builder.BuildResult, opts MergeOptions) (data []byte, existed bool, err error)`: Produces merged YAML bytes without writing to disk.
+- `ResolveAdminAddrAndTLS(adminAddr string, adminSet bool, cfg *trectacore.Config, resolvedPath string, hasConfig bool) (string, bool)`: Determines the effective Control/Admin API listen address and whether TLS (`flecta.http.tls` / `tls_cert` + `tls_key`) is enabled (`admin.go`).
 - `ResolveDotEnv(explicit, configPath string) (string, bool)`: Locates `.env` file.
 - `ResolvePath(explicit string) (string, bool)`: Resolves explicit or default local config path.
 - `ResolveSource(ctx context.Context, explicit string) (localPath string, sourceLabel string, hasConfig bool, err error)`: Resolves local or remote config source.

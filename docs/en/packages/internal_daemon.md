@@ -4,6 +4,12 @@ Import path: `github.com/baibeicha/trecta/internal/daemon`
 
 Integrates `trectacore.Engine` into the `flecta` application lifecycle, event bus, and web Control API.
 
+Key runtime details:
+- Registers transport/inbound registries from `trectacore/presets` (`presets.DefaultRegistry()`, `presets.DefaultInboundRegistry()`, `presets.WithProcessAttribution()`) and `xtransports`.
+- Wraps the SQLite VCR store with `corevcr.NewRedactingStore(sq)` on both initial startup and live settings reload so sensitive headers/credentials are redacted before persistence.
+- Supports `AdminToken` (`--admin-token` / `TRECTA_ADMIN_TOKEN`) authentication on Control API routes.
+- Corporate Egress Gateway (`internal/egress`) was extracted to the standalone `trecta-egress` repository.
+
 ## Types
 
 ### `Daemon`

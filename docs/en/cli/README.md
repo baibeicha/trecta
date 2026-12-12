@@ -1,6 +1,6 @@
 # trecta CLI Reference
 
-`trecta` is a modular proxy daemon, TUI monitor, and egress gateway backed by `trectacore` and `flecta`.
+`trecta` is a modular proxy daemon and TUI monitor backed by `trectacore` and `flecta`. This repository also ships `trecta-server` (`cmd/trecta-server`), a slim headless VPS proxy server without TUI, SQLite, or client-only dependencies (see [Headless VPS Server (`trecta-server`)](#headless-vps-server-trecta-server)). The corporate Egress Gateway (`internal/egress`) has been extracted to the standalone `trecta-egress` repository.
 
 ## Global Usage
 
@@ -19,6 +19,7 @@ Flags:
 - `--env <path>`: Path to `.env` file (auto-discovers `.env` in working or config directory).
 - `--listen <addr>`: Proxy listen address (default `127.0.0.1:8080`).
 - `--admin <addr>`: Control API / flecta HTTP listen address (default `127.0.0.1:9091`).
+- `--admin-token <token>`: Control API auth token (or set `TRECTA_ADMIN_TOKEN`). Required when binding `--admin` to a non-loopback address without `flecta.http.tls`.
 - `--allow-local`: Allow proxying to `127.0.0.1/32` (default `false`, dev only).
 - `--sysproxy`: Enable OS system proxy on start and restore on exit (default `false`).
 - `--tun`: Enable TUN virtual network adapter (requires admin/Wintun or `CAP_NET_ADMIN`, default `false`).
@@ -354,3 +355,88 @@ Flags:
 ### `version`
 
 Print `trecta` version (`version`, `-v`, `--version`).
+
+---
+
+## Headless VPS Server (`trecta-server`)
+
+`trecta-server` (`cmd/trecta-server`) is a slim headless binary for VPS deployments with zero TUI, SQLite, or desktop client dependencies. See [`deploy/README.md`](../../../deploy/README.md) for Docker, Docker Compose, and `systemd` packaging.
+
+```text
+trecta-server <command> [flags]
+```
+
+### `trecta-server serve`
+
+Start headless VPS proxy listeners and admin/health HTTP endpoints (`/healthz`, `/readyz`, `/metrics`, `POST /api/v1/reload`).
+
+Flags:
+- `--config <path>`: Path to YAML/JSON config file or remote URL (defaults to `trecta.yaml` / `config.yaml` if present).
+- `--env <path>`: Path to `.env` file (auto-discovers `.env` in working or config directory).
+- `--listen <addr>`: Proxy listen address override (default `:443`).
+- `--admin <addr>`: Control API / `flecta` HTTP listen address (default `127.0.0.1:9091`).
+- `--admin-token <token>`: Admin API auth token (or set `TRECTA_ADMIN_TOKEN`). Sent via `X-Trecta-Token` or `Authorization: Bearer <token>`.
+- `--allow-local`: Allow proxying to `127.0.0.1/32` (default `false`, dev only).
+
+> [!IMPORTANT]
+> `trecta-server serve` refuses to bind `--admin` (or `flecta.http.addr` / `control_api_addr`) to a non-loopback address unless `--admin-token` / `TRECTA_ADMIN_TOKEN` is set or TLS is configured via `flecta.http.tls` (`tls: true`, `tls.enabled: true`, or `tls_cert` + `tls_key`).
+
+Examples:
+```bash
+trecta-server serve --config trecta-server.yaml
+TRECTA_ADMIN_TOKEN=secret trecta-server serve --config trecta-server.yaml --admin 0.0.0.0:9091
+```
+
+### `trecta-server validate`
+
+Validate `trecta-server` YAML/JSON configuration (including remote URLs and `.env` expansion).
+
+Flags:
+- `--config <path>`: Path to YAML/JSON config file.
+- `--env <path>`: Path to `.env` file (auto-discovers `.env` if omitted).
+
+### `trecta-server keygen reality`
+
+Generate a REALITY X25519 keypair, UUIDv4, and hex ShortIDs.
+
+Flags:
+- `--short-ids <n>`: Number of 8-byte hex short IDs to generate (default `2`).
+- `--json`: Output as JSON (default `false`).
+
+Examples:
+```bash
+trecta-server keygen reality
+trecta-server keygen reality --short-ids 4 --json
+```
+
+### `trecta-server server init`
+
+Bootstrap a VPS server configuration (`trecta-server.yaml`) and print client share URIs (and optional Unicode QR code).
+
+Flags:
+- `--mode <mode>`: Server mode (currently `vps`, default `vps`).
+- `--preset <preset>`: VPS listener preset (`all|reality|trojan|ss2022|https-proxy|mixed`, default `all`).
+- `--host <host>`: Server public IP or domain (default `example.com`).
+- `--listen <addr>`: Primary listener address (default `:443`).
+- `--dest <host:port>`: REALITY fallback destination (default `www.microsoft.com:443`).
+- `--sni <name>`: REALITY server name / SNI (default `www.microsoft.com`).
+- `--out <path>`: Output YAML path (default `trecta-server.yaml`; use `-` for stdout).
+- `--stdout`: Write YAML to stdout instead of a file (default `false`).
+- `--qr`: Print Unicode QR code for the primary share URI (default `true`).
+
+Examples:
+```bash
+# Full VPS bundle (:443 VLESS+REALITY, :8443 Trojan, :8388 SS2022)
+trecta-server server init --mode vps --host your-vps-ip-or-domain
+
+# Single listener presets
+trecta-server server init --mode vps --preset reality --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset trojan --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset ss2022 --host your-vps-ip-or-domain
+trecta-server server init --mode vps --preset https-proxy --listen :8443
+trecta-server server init --mode vps --preset mixed --listen :1080
+```
+
+### `trecta-server version` / `help`
+
+Print `trecta-server` version (`version`, `-v`, `--version`) or usage (`help`, `-h`, `--help`).

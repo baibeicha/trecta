@@ -2,21 +2,29 @@
 
 [Русский](README.ru.md)
 
-Modular proxy daemon, CLI, interactive TUI (`flecta/goatui`), and egress gateway (`Apache-2.0`), built on [`trectacore`](https://github.com/baibeicha/trectacore) and [`flecta`](https://github.com/baibeicha/flecta).
+Modular proxy daemon, CLI, interactive TUI (`flecta/goatui`), and headless VPS proxy server (`Apache-2.0`), built on [`trectacore`](https://github.com/baibeicha/trectacore) and [`flecta`](https://github.com/baibeicha/flecta).
+
+> [!NOTE]
+> The repository provides two binaries:
+> - **`cmd/trecta`** — full client daemon, interactive GoatUI TUI, `sysproxy`, `autostart`, `tun`, `sub`, `sync`, and `share`.
+> - **`cmd/trecta-server`** — slim headless VPS proxy server (`serve`, `validate`, `keygen reality`, `server init --mode vps`) with zero TUI, SQLite, or client-only dependencies (see [`deploy/README.md`](deploy/README.md)).
+>
+> The corporate Egress Gateway (`internal/egress`) has been extracted to the standalone `trecta-egress` repository.
 
 ## Installation
 
-Requires Go 1.24+ (module targets Go 1.27.3).
+Requires Go 1.27.5+ (module targets Go 1.27.5).
 
 ```sh
 # Install pinned release
 go install github.com/baibeicha/trecta@v0.1.0-b.2
 
-# Or install latest
+# Or install latest client binary
 go install github.com/baibeicha/trecta@latest
-
-# Or from cmd/trecta
 go install github.com/baibeicha/trecta/cmd/trecta@latest
+
+# Or install slim headless VPS server binary
+go install github.com/baibeicha/trecta/cmd/trecta-server@latest
 ```
 
 Make sure `$(go env GOPATH)/bin` is on your `PATH`.
@@ -59,6 +67,7 @@ Common flags for `start` and `serve`:
 - `--env <path>`: `.env` file path (auto-discovers `.env` in working directory or config directory)
 - `--listen <addr>`: proxy listen address (default `127.0.0.1:8080`)
 - `--admin <addr>`: Control API / `flecta` HTTP address (default `127.0.0.1:9091`)
+- `--admin-token <token>`: Control API auth token (or set `TRECTA_ADMIN_TOKEN`); required when binding `--admin` to a non-loopback address without `flecta.http.tls`
 - `--sysproxy`: enable OS system proxy on start and restore on exit
 - `--tun`: enable TUN virtual network adapter
 - `--mitm`: enable MITM TLS inspection
@@ -67,6 +76,24 @@ Common flags for `start` and `serve`:
 - `-d` / `--daemon` (`start` and `serve`): run backend detached in the background (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` on Windows, `Setsid` + `SIGHUP` ignored on Linux) so closing the terminal keeps `trecta` running; `start -d` then opens GoatUI attached to it (or reattaches if already running)
 - `--pid-file <path>` and `--log-file <path>` (`start -d` / `serve -d` / `stop` / `status` / `tui`): custom PID state and log file paths (default under OS user cache dir `trecta/`)
 - `--hidden`: detach console window on Windows / ignore `SIGHUP` on Unix (used by OS autostart)
+
+## Headless VPS Server (`trecta-server`)
+
+`cmd/trecta-server` is a minimal headless binary (`internal/servercli` + `internal/serverrt`) for VPS deployments without TUI, SQLite, or desktop client dependencies:
+
+```sh
+# Generate REALITY X25519 keypair, UUID, and ShortIDs
+trecta-server keygen reality
+
+# Initialize a VPS config (presets: all | reality | trojan | ss2022 | https-proxy | mixed)
+trecta-server server init --mode vps --preset reality --host your-vps-ip-or-domain
+
+# Validate and run
+trecta-server validate --config trecta-server.yaml
+trecta-server serve --config trecta-server.yaml --admin 127.0.0.1:9091
+```
+
+For Docker, Docker Compose, hardened `systemd` units, and kernel BBR tuning, see [`deploy/README.md`](deploy/README.md) and the [Documentation](docs/README.md).
 
 ## Remote `--config` URLs, `.env` Expansion, and Reload
 

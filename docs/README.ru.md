@@ -2,16 +2,22 @@
 
 [English version](README.md)
 
-## Справочник CLI
+Требуется Go `1.27.5`. Репозиторий предоставляет два бинарных файла: `cmd/trecta` (клиентский демон, TUI, `sysproxy`, `autostart`, `tun`, `sub`, `share`) и `cmd/trecta-server` (облегчённый headless VPS прокси-сервер без зависимостей TUI/SQLite/клиента). Корпоративный шлюз исходящего трафика (`internal/egress`) вынесен в отдельный репозиторий `trecta-egress`.
 
-- [Справочник CLI](ru/cli/README.md) — Полный справочник по всем командам, подкомандам, флагам, значениям по умолчанию и примерам использования `trecta`.
+## Справочник CLI и развёртывания
+
+- [Справочник CLI](ru/cli/README.md) — Полный справочник по всем командам, подкомандам, флагам, значениям по умолчанию и примерам использования `trecta` и `trecta-server`.
+- [Руководство по развёртыванию VPS](../deploy/README.md) — Docker, Docker Compose, защищённый юнит `systemd` и настройка ядра Linux для `trecta-server`.
 
 ## Справочник пакетов
 
-- [cmd/trecta](ru/packages/cmd_trecta.md) — Точка входа исполняемого файла.
-- [internal/cli](ru/packages/internal_cli.md) — Обработчики команд CLI, жизненный цикл демона и настройка TUN.
+- [cmd/trecta](ru/packages/cmd_trecta.md) — Точка входа клиентского исполняемого файла.
+- [cmd/trecta-server](ru/packages/cmd_trecta_server.md) — Точка входа облегчённого headless VPS-сервера.
+- [internal/cli](ru/packages/internal_cli.md) — Обработчики команд клиентского CLI, жизненный цикл демона и настройка TUN.
 - [internal/daemon](ru/packages/internal_daemon.md) — Интеграция с `flecta`, Control API и горячая перезагрузка.
-- [internal/config](ru/packages/internal_config.md) — Загрузка YAML/JSON/удалённых конфигов, `.env`, переопределения `.routes.json` и слияние YAML AST.
+- [internal/servercli](ru/packages/internal_servercli.md) — CLI headless VPS-сервера (`serve`, `validate`, `keygen reality`, `server init`).
+- [internal/serverrt](ru/packages/internal_serverrt.md) — Облегчённый headless VPS рантайм (`Runner`, `BuildApp`, проверки здоровья, защищённая перезагрузка).
+- [internal/config](ru/packages/internal_config.md) — Загрузка YAML/JSON/удалённых конфигов, `.env`, разрешение admin/TLS, переопределения `.routes.json` и слияние YAML AST.
 - [internal/builder](ru/packages/internal_builder.md) — Дедупликация, проверка задержки и построение иерархии пулов.
 - [internal/geomgr](ru/packages/internal_geomgr.md) — Кэш, загрузка, валидация и диагностика баз GeoIP/GeoSite.
 - [internal/sub](ru/packages/internal_sub.md) — Загрузка подписок, нормализация URL и парсинг форматов.

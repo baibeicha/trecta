@@ -4,6 +4,12 @@
 
 Интегрирует `trectacore.Engine` в жизненный цикл приложения `flecta`, шину событий и веб Control API.
 
+Ключевые детали рантайма:
+- Регистрирует реестры транспортов и входящих протоколов из `trectacore/presets` (`presets.DefaultRegistry()`, `presets.DefaultInboundRegistry()`, `presets.WithProcessAttribution()`) и `xtransports`.
+- Оборачивает SQLite-хранилище VCR в `corevcr.NewRedactingStore(sq)` как при старте, так и при горячем обновлении настроек, чтобы секретные заголовки и учётные данные редактировались перед записью.
+- Поддерживает аутентификацию Control API через `AdminToken` (`--admin-token` / `TRECTA_ADMIN_TOKEN`).
+- Корпоративный шлюз исходящего трафика (`internal/egress`) вынесен в отдельный репозиторий `trecta-egress`.
+
 ## Типы
 
 ### `Daemon`

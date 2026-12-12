@@ -2,21 +2,29 @@
 
 [English](README.md)
 
-Модульный прокси-демон, CLI, интерактивный TUI (`flecta/goatui`) и Egress Gateway (`Apache-2.0`), построенный поверх сетевого ядра [`trectacore`](https://github.com/baibeicha/trectacore) и микросервисного фреймворка [`flecta`](https://github.com/baibeicha/flecta).
+Модульный прокси-демон, CLI, интерактивный TUI (`flecta/goatui`) и облегчённый headless VPS-сервер (`Apache-2.0`), построенный поверх сетевого ядра [`trectacore`](https://github.com/baibeicha/trectacore) и микросервисного фреймворка [`flecta`](https://github.com/baibeicha/flecta).
+
+> [!NOTE]
+> В репозитории собираются два бинарных файла:
+> - **`cmd/trecta`** — полноценный клиентский демон, интерактивный TUI GoatUI, `sysproxy`, `autostart`, `tun`, `sub`, `sync` и `share`.
+> - **`cmd/trecta-server`** — облегчённый headless VPS прокси-сервер (`serve`, `validate`, `keygen reality`, `server init --mode vps`) без зависимостей TUI, SQLite и клиентских модулей (см. [`deploy/README.md`](deploy/README.md)).
+>
+> Корпоративный шлюз исходящего трафика (`internal/egress`) вынесен в отдельный репозиторий `trecta-egress`.
 
 ## Установка
 
-Требуется Go 1.24+ (в `go.mod` указан Go 1.27.3).
+Требуется Go 1.27.5+ (в `go.mod` указан Go 1.27.5).
 
 ```sh
 # Фиксированная версия
 go install github.com/baibeicha/trecta@v0.1.0-b.2
 
-# Или последняя версия
+# Или последняя клиентская сборка
 go install github.com/baibeicha/trecta@latest
-
-# Или через cmd/trecta
 go install github.com/baibeicha/trecta/cmd/trecta@latest
+
+# Или облегчённый headless VPS-сервер
+go install github.com/baibeicha/trecta/cmd/trecta-server@latest
 ```
 
 Убедитесь, что `$(go env GOPATH)/bin` добавлен в `PATH`.
@@ -59,6 +67,7 @@ trecta share --config trecta.yaml --pac
 - `--env <path>`: путь к `.env` файлу (автопоиск `.env` в рабочей директории или рядом с конфигом)
 - `--listen <addr>`: адрес прокси-слушателя (по умолчанию `127.0.0.1:8080`)
 - `--admin <addr>`: адрес Control API / `flecta` HTTP (по умолчанию `127.0.0.1:9091`)
+- `--admin-token <token>`: токен аутентификации Control API (или переменная `TRECTA_ADMIN_TOKEN`); обязателен при привязке `--admin` к не-loopback адресу без `flecta.http.tls`
 - `--sysproxy`: включить системный прокси ОС при старте и восстановить при выходе
 - `--tun`: включить виртуальный сетевой адаптер TUN
 - `--mitm`: включить MITM TLS-инспекцию
@@ -67,6 +76,24 @@ trecta share --config trecta.yaml --pac
 - `-d` / `--daemon` (`start` и `serve`): запустить бэкенд в фоне (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` на Windows, `Setsid` + игнорирование `SIGHUP` на Linux), чтобы закрытие терминала не останавливало демон; `start -d` сразу открывает GoatUI (либо переподключается к уже запущенному демону)
 - `--pid-file <path>` и `--log-file <path>` (`start -d` / `serve -d` / `stop` / `status` / `tui`): явные пути PID-файла и лога (по умолчанию в пользовательском каталоге кэша `trecta/`)
 - `--hidden`: отсоединить консольное окно в Windows / игнорировать `SIGHUP` в Unix (используется автозапуском ОС)
+
+## Headless VPS-сервер (`trecta-server`)
+
+`cmd/trecta-server` — минимальный headless-бинарник (`internal/servercli` + `internal/serverrt`) для развёртывания на VPS без TUI, SQLite и десктопных зависимостей:
+
+```sh
+# Генерация ключей REALITY X25519, UUID и ShortID
+trecta-server keygen reality
+
+# Генерация конфига VPS (пресеты: all | reality | trojan | ss2022 | https-proxy | mixed)
+trecta-server server init --mode vps --preset reality --host your-vps-ip-or-domain
+
+# Проверка и запуск
+trecta-server validate --config trecta-server.yaml
+trecta-server serve --config trecta-server.yaml --admin 127.0.0.1:9091
+```
+
+Инструкции по Docker, Docker Compose, systemd-юнитам и настройке BBR см. в [`deploy/README.md`](deploy/README.md) и в [Документации](docs/README.ru.md).
 
 ## Удалённый `--config` по URL, `.env` и перезагрузка (`Reload`)
 

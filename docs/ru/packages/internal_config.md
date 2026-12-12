@@ -2,7 +2,7 @@
 
 Путь импорта: `github.com/baibeicha/trecta/internal/config`
 
-Загружает конфигурацию `trecta` и `flecta` из YAML/JSON-файлов и удалённых URL, управляет `.env`, sidecar-переопределениями `.routes.json` и слиянием YAML с сохранением AST.
+Загружает конфигурацию `trecta` и `flecta` из YAML/JSON-файлов и удалённых URL, разрешает адрес Control/Admin API и статус TLS (`admin.go`), управляет `.env`, sidecar-переопределениями `.routes.json` и слиянием YAML с сохранением AST.
 
 ## Константы
 
@@ -21,6 +21,7 @@
 
 - `DiscoverConfigs(activePath string) []ConfigEntry`
 - `FlectaOptions(configPath string) []flecta.Option`
+- `IsLoopbackListenAddr(addr string) bool`
 - `IsRemoteURL(path string) bool`
 - `Load(path string) (*trectacore.Config, error)`
 - `LoadDiagramLayout(configPath string) map[string]DiagramNodePos`
@@ -33,6 +34,7 @@
 - `RefreshRemoteConfig(ctx context.Context, localPath string) (bool, error)`
 - `RemoteSourceURL(localPath string) string`
 - `RenderMergedYAML(targetPath string, result *builder.BuildResult, opts MergeOptions) (data []byte, existed bool, err error)`
+- `ResolveAdminAddrAndTLS(adminAddr string, adminSet bool, cfg *trectacore.Config, resolvedPath string, hasConfig bool) (string, bool)` (`admin.go`)
 - `ResolveDotEnv(explicit, configPath string) (string, bool)`
 - `ResolvePath(explicit string) (string, bool)`
 - `ResolveSource(ctx context.Context, explicit string) (localPath string, sourceLabel string, hasConfig bool, err error)`
