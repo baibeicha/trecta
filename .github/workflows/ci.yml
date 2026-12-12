@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+      - name: Build binaries
+        run: go build -o /dev/null ./cmd/trecta ./cmd/trecta-server
+
+      - name: Verify cmd/trecta-server dependency boundaries
+        run: |
+          deps=$(go list -deps ./cmd/trecta-server)
+          if echo "$deps" | grep -E '(goatui|internal/tui|sqlite|trectacore/tun|internal/tun|sysproxy|autostart)'; then
+            echo "ERROR: cmd/trecta-server depends on forbidden package(s)"
+            exit 1
+          fi
+
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

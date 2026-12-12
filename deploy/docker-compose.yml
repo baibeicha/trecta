@@ -1,0 +1,27 @@
+services:
+  trecta-vps:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: trecta-server:latest
+    container_name: trecta-vps
+    profiles: ["vps"]
+    ports:
+      - "443:443/tcp"
+      - "443:443/udp"
+      - "8443:8443/tcp"
+      - "8388:8388/tcp"
+    volumes:
+      - ./trecta-server.yaml:/etc/trecta/trecta-server.yaml:ro
+    environment:
+      TRECTA_ADMIN_TOKEN: ${TRECTA_ADMIN_TOKEN:-}
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
