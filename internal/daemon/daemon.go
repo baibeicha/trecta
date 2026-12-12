@@ -33,7 +33,6 @@ import (
 	"github.com/baibeicha/trecta/internal/autostart"
 	"github.com/baibeicha/trecta/internal/ca"
 	"github.com/baibeicha/trecta/internal/config"
-	"github.com/baibeicha/trecta/internal/egress"
 	"github.com/baibeicha/trecta/internal/geomgr"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trecta/internal/sub"
@@ -316,23 +315,6 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 	}
 	inReg := trectacore.DefaultInboundRegistry()
 	xtransports.RegisterInboundAll(inReg)
-	var egressOpts []egress.Option
-	if vcrStore != nil {
-		egressOpts = append(egressOpts, func(gc *egress.GatewayConfig) {
-			gc.VCRStore = vcrStore
-			gc.VCRMode = corevcr.Mode(strings.ToLower(strings.TrimSpace(cfg.VCR.Mode)))
-		})
-	}
-	if opts.Metrics != nil {
-		egressOpts = append(egressOpts, func(gc *egress.GatewayConfig) {
-			if tel, err := egress.NewTelemetry(egress.TelemetryConfig{
-				Metrics: opts.Metrics,
-			}); err == nil {
-				gc.Telemetry = tel
-			}
-		})
-	}
-	egress.RegisterInbound(inReg, egressOpts...)
 	engOpts = append(engOpts, trectacore.WithInboundRegistry(inReg))
 	if cfg.MITM.Enabled {
 		caObj, err := ca.LoadOrCreate(cfg.MITM.CertPath, cfg.MITM.KeyPath)
@@ -1108,10 +1090,11 @@ func (d *Daemon) ApplySettingsUpdate(patch SettingsSnapshot) error {
 			if err != nil {
 				return fmt.Errorf("daemon: open vcr sqlite: %w", err)
 			}
+			redacted := corevcr.NewRedactingStore(sq)
 			d.mu.Lock()
-			d.vcrStore = sq
+			d.vcrStore = redacted
 			d.mu.Unlock()
-			d.engine.SetVCRStore(sq)
+			d.engine.SetVCRStore(redacted)
 			if oldVCR != nil {
 				_ = oldVCR.Close()
 			}

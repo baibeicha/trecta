@@ -157,16 +157,6 @@ func Main() {
 			fmt.Fprintf(os.Stderr, "geo failed: %v\n", err)
 			os.Exit(1)
 		}
-	case "keygen":
-		if err := runKeygen(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
-			os.Exit(1)
-		}
-	case "server":
-		if err := runServer(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "server failed: %v\n", err)
-			os.Exit(1)
-		}
 	case "version", "-v", "--version":
 		fmt.Printf("trecta %s\n", version)
 	case "-h", "--help", "help":
@@ -311,8 +301,8 @@ func buildDaemonApp(flags daemonFlags, extra ...any) (*flecta.App, error) {
 	if flags.adminSet || !hasConfig {
 		opts = append(opts, flecta.Set("flecta.http.addr", flags.adminAddr))
 	}
-	effectiveAdmin, tlsEnabled := resolveAdminAddrAndTLS(flags, cfg, resolvedPath, hasConfig)
-	if !isLoopbackListenAddr(effectiveAdmin) && flags.adminToken == "" && !tlsEnabled {
+	effectiveAdmin, tlsEnabled := config.ResolveAdminAddrAndTLS(flags.adminAddr, flags.adminSet, cfg, resolvedPath, hasConfig)
+	if !config.IsLoopbackListenAddr(effectiveAdmin) && flags.adminToken == "" && !tlsEnabled {
 		return nil, fmt.Errorf("refusing to bind Control API to non-loopback address %q without --admin-token (or TRECTA_ADMIN_TOKEN) or flecta.http.tls", effectiveAdmin)
 	}
 	adminOpt := ""
@@ -1959,7 +1949,7 @@ func joinOrNone(items []string) string {
 }
 
 func printUsage() {
-	fmt.Print(`trecta - modular proxy daemon, TUI & egress gateway
+	fmt.Print(`trecta - modular proxy daemon & TUI
 
 Usage:
   trecta <command> [flags]
@@ -1985,8 +1975,6 @@ Commands:
   configs     List discovered configuration files (* = active)
   switch      Hot-switch the running daemon to another config file
   geo         Inspect, update, or test GeoIP/GeoSite databases (status|update|test)
-  keygen      Generate cryptographic keys and IDs (reality)
-  server      Bootstrap server configs and client share URIs (init)
   validate    Validate trecta YAML/JSON configuration
   version     Print trecta version
 

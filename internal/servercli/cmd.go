@@ -1,7 +1,9 @@
-package cli
+// Package servercli implements the CLI entrypoint for the headless trecta-server binary.
+package servercli
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,18 +12,174 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
-	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
+	"github.com/baibeicha/flecta/lifecycle"
+	"github.com/baibeicha/trecta/internal/config"
+	"github.com/baibeicha/trecta/internal/serverrt"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/xtransports"
 	"github.com/baibeicha/trectacore/xtransports/reality"
 	"gopkg.in/yaml.v3"
 )
+
+const version = "0.1.0-b.8"
+
+// Main runs the trecta-server CLI.
+func Main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		return
+	}
+
+	switch os.Args[1] {
+	case "serve":
+		if err := runServe(os.Args[2:]); err != nil {
+			slog.Error("serve failed", "err", err)
+			os.Exit(1)
+		}
+	case "validate":
+		if err := runValidate(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid config: %v\n", err)
+			os.Exit(1)
+		}
+	case "keygen":
+		if err := runKeygen(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "keygen failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "server":
+		if err := runServer(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "server failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "version", "-v", "--version":
+		fmt.Printf("trecta-server %s\n", version)
+	case "-h", "--help", "help":
+		printUsage()
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
+		printUsage()
+		os.Exit(2)
+	}
+}
+
+func parseServeFlags(args []string) (serverrt.Options, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to YAML/JSON config file (defaults to trecta.yaml/config.yaml if present)")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env in working or config directory)")
+	listenAddr := fs.String("listen", ":443", "proxy listen address")
+	adminAddr := fs.String("admin", "127.0.0.1:9091", "Control API / flecta HTTP listen address")
+	adminToken := fs.String("admin-token", "", "Admin API auth token (or set TRECTA_ADMIN_TOKEN)")
+	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32 (dev only)")
+	if err := fs.Parse(args); err != nil {
+		return serverrt.Options{}, err
+	}
+
+	token := strings.TrimSpace(*adminToken)
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_TOKEN"))
+	}
+
+	opts := serverrt.Options{
+		ConfigPath: *cfgPath,
+		EnvPath:    *envPath,
+		ListenAddr: *listenAddr,
+		AdminAddr:  *adminAddr,
+		AdminToken: token,
+		AllowLocal: *allowLocal,
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "listen":
+			opts.ListenOverride = true
+		case "admin":
+			opts.AdminSet = true
+		}
+	})
+	return opts, nil
+}
+
+func runServe(args []string) error {
+	opts, err := parseServeFlags(args)
+	if err != nil {
+		return err
+	}
+	app, err := serverrt.BuildApp(opts)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	runner := lifecycle.New(app,
+		lifecycle.WithBuildTimeout(20*time.Second),
+		lifecycle.WithStopTimeout(10*time.Second),
+	)
+	if err := runner.Start(ctx); err != nil {
+		return err
+	}
+	waitErr := runner.Wait(ctx)
+	stopErr := runner.Stop(context.Background())
+	return errors.Join(waitErr, stopErr)
+}
+
+func runValidate(args []string) error {
+	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to YAML/JSON config file")
+	envPath := fs.String("env", "", "path to .env file (auto-discovers .env if omitted)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	resolved, sourceLabel, ok, err := config.ResolveSource(context.Background(), *cfgPath)
+	if err != nil {
+		return err
+	}
+	if _, _, err := config.LoadDotEnv(*envPath, resolved); err != nil {
+		return err
+	}
+	if !ok {
+		cfg := trectacore.DefaultConfig()
+		if err := validateEngineConfig(cfg); err != nil {
+			return err
+		}
+		fmt.Println("config valid (default)")
+		return nil
+	}
+	cfg, err := config.Load(resolved)
+	if err != nil {
+		return err
+	}
+	if err := validateEngineConfig(cfg); err != nil {
+		return err
+	}
+	fmt.Printf("config valid (%s)\n", sourceLabel)
+	return nil
+}
+
+func validateEngineConfig(cfg *trectacore.Config) error {
+	reg := trectacore.DefaultRegistry()
+	xtransports.RegisterAll(reg)
+	inReg := trectacore.DefaultInboundRegistry()
+	xtransports.RegisterInboundAll(inReg)
+	eng, err := trectacore.New(cfg,
+		trectacore.WithTransportRegistry(reg),
+		trectacore.WithInboundRegistry(inReg),
+	)
+	if err != nil {
+		return err
+	}
+	return eng.Shutdown(context.Background())
+}
 
 type realityKeygenOutput struct {
 	PrivateKey string   `json:"private_key"`
@@ -32,7 +190,7 @@ type realityKeygenOutput struct {
 
 func runKeygen(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: trecta keygen reality [--short-ids N] [--json]")
+		return errors.New("usage: trecta-server keygen reality [--short-ids N] [--json]")
 	}
 	switch strings.ToLower(strings.TrimSpace(args[0])) {
 	case "reality":
@@ -91,7 +249,7 @@ func runKeygenReality(args []string, out io.Writer) error {
 
 func runServer(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: trecta server init [--mode vps|egress|hybrid] [flags]")
+		return errors.New("usage: trecta-server server init [--mode vps] [--preset all|reality|trojan|ss2022|https-proxy|mixed] [flags]")
 	}
 	switch strings.ToLower(strings.TrimSpace(args[0])) {
 	case "init":
@@ -130,7 +288,8 @@ type serverFlectaHTTP struct {
 
 func runServerInit(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("server init", flag.ContinueOnError)
-	modeFlag := fs.String("mode", "vps", "server mode (vps|egress|hybrid)")
+	modeFlag := fs.String("mode", "vps", "server mode (vps)")
+	presetFlag := fs.String("preset", "all", "VPS listener preset (all|reality|trojan|ss2022|https-proxy|mixed)")
 	hostFlag := fs.String("host", "example.com", "server public IP or domain")
 	listenFlag := fs.String("listen", ":443", "primary listener address")
 	destFlag := fs.String("dest", "www.microsoft.com:443", "REALITY fallback destination")
@@ -143,10 +302,15 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(*modeFlag))
-	switch mode {
-	case "vps", "egress", "hybrid":
+	if mode != "vps" {
+		return fmt.Errorf("unsupported --mode %q (expected vps)", *modeFlag)
+	}
+
+	preset := strings.ToLower(strings.TrimSpace(*presetFlag))
+	switch preset {
+	case "all", "reality", "trojan", "ss2022", "https-proxy", "mixed":
 	default:
-		return fmt.Errorf("unsupported --mode %q (expected vps, egress, or hybrid)", *modeFlag)
+		return fmt.Errorf("unsupported --preset %q (expected all, reality, trojan, ss2022, https-proxy, or mixed)", *presetFlag)
 	}
 
 	host := strings.TrimSpace(*hostFlag)
@@ -169,7 +333,7 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 	var listeners []trectacore.ListenerConfig
 	var shareItems []share.LinkItem
 
-	if mode == "vps" || mode == "hybrid" {
+	if preset == "all" || preset == "reality" {
 		priv, pub, err := reality.GenerateX25519Keypair()
 		if err != nil {
 			return err
@@ -186,82 +350,83 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
+		listeners = append(listeners, trectacore.ListenerConfig{
+			Name:   "vless-reality",
+			Type:   "vless-reality",
+			Listen: listenAddr,
+			Reality: &trectacore.RealityConfig{
+				PrivateKey:  priv,
+				PublicKey:   pub,
+				ShortIDs:    []string{sid1, sid2},
+				Dest:        dest,
+				ServerNames: []string{sni},
+				UUIDs:       []string{uuid},
+			},
+		})
+		vlessURI := formatVLESSRealityURI(uuid, host, extractPort(listenAddr, "443"), pub, sid1, sni, "trecta-reality")
+		shareItems = append(shareItems, share.LinkItem{Name: "trecta-reality", Kind: "vless-reality", URI: vlessURI})
+	}
+
+	if preset == "all" || preset == "trojan" {
 		trojanPass, err := generateRandomHex(16)
 		if err != nil {
 			return err
 		}
+		trojanListen := listenAddr
+		if preset == "all" {
+			trojanListen = siblingListenAddr(listenAddr, "8443")
+		}
+		listeners = append(listeners, trectacore.ListenerConfig{
+			Name:     "trojan",
+			Type:     "trojan",
+			Listen:   trojanListen,
+			Password: trojanPass,
+			TLS: &trectacore.ListenerTLSConfig{
+				Enabled:    true,
+				ServerName: host,
+			},
+		})
+		trojanURI := formatTrojanURI(trojanPass, host, extractPort(trojanListen, "8443"), host, "trecta-trojan")
+		shareItems = append(shareItems, share.LinkItem{Name: "trecta-trojan", Kind: "trojan", URI: trojanURI})
+	}
+
+	if preset == "all" || preset == "ss2022" {
 		ssPSK, err := generateBase64Key(32)
 		if err != nil {
 			return err
 		}
-
-		trojanListen := siblingListenAddr(listenAddr, "8443")
-		ssListen := siblingListenAddr(listenAddr, "8388")
-
-		listeners = append(listeners,
-			trectacore.ListenerConfig{
-				Name:   "vless-reality",
-				Type:   "vless-reality",
-				Listen: listenAddr,
-				Reality: &trectacore.RealityConfig{
-					PrivateKey:  priv,
-					PublicKey:   pub,
-					ShortIDs:    []string{sid1, sid2},
-					Dest:        dest,
-					ServerNames: []string{sni},
-					UUIDs:       []string{uuid},
-				},
-			},
-			trectacore.ListenerConfig{
-				Name:     "trojan",
-				Type:     "trojan",
-				Listen:   trojanListen,
-				Password: trojanPass,
-				TLS: &trectacore.ListenerTLSConfig{
-					Enabled:    true,
-					ServerName: host,
-				},
-			},
-			trectacore.ListenerConfig{
-				Name:         "ss2022",
-				Type:         "ss2022",
-				Listen:       ssListen,
-				Method:       "2022-blake3-aes-256-gcm",
-				PreSharedKey: ssPSK,
-			},
-		)
-
-		vlessURI := formatVLESSRealityURI(uuid, host, extractPort(listenAddr, "443"), pub, sid1, sni, "trecta-reality")
-		trojanURI := formatTrojanURI(trojanPass, host, extractPort(trojanListen, "8443"), host, "trecta-trojan")
-		ssURI := formatSSURI("2022-blake3-aes-256-gcm", ssPSK, host, extractPort(ssListen, "8388"), "trecta-ss2022")
-
-		shareItems = append(shareItems,
-			share.LinkItem{Name: "trecta-reality", Kind: "vless-reality", URI: vlessURI},
-			share.LinkItem{Name: "trecta-trojan", Kind: "trojan", URI: trojanURI},
-			share.LinkItem{Name: "trecta-ss2022", Kind: "ss2022", URI: ssURI},
-		)
-	}
-
-	if mode == "egress" || mode == "hybrid" {
-		egressListen := listenAddr
-		if mode == "hybrid" {
-			egressListen = siblingListenAddr(listenAddr, "8081")
+		ssListen := listenAddr
+		if preset == "all" {
+			ssListen = siblingListenAddr(listenAddr, "8388")
 		}
 		listeners = append(listeners, trectacore.ListenerConfig{
-			Name:   "reverse-egress",
-			Type:   "reverse-egress",
-			Listen: egressListen,
-			Services: []trectacore.EgressServiceConfig{
-				{
-					Name:          "openai-proxy",
-					PathPrefix:    "/v1/openai",
-					TargetBaseURL: "https://api.openai.com",
-					InjectHeaders: map[string]string{
-						"Authorization": "Bearer vault://secret/data/openai#api_key",
-					},
-					StripHeaders: []string{"Authorization", "X-Api-Key"},
-				},
+			Name:         "ss2022",
+			Type:         "ss2022",
+			Listen:       ssListen,
+			Method:       "2022-blake3-aes-256-gcm",
+			PreSharedKey: ssPSK,
+		})
+		ssURI := formatSSURI("2022-blake3-aes-256-gcm", ssPSK, host, extractPort(ssListen, "8388"), "trecta-ss2022")
+		shareItems = append(shareItems, share.LinkItem{Name: "trecta-ss2022", Kind: "ss2022", URI: ssURI})
+	}
+
+	if preset == "https-proxy" {
+		listeners = append(listeners, trectacore.ListenerConfig{
+			Name:   "https-proxy",
+			Type:   "http",
+			Listen: listenAddr,
+			TLS: &trectacore.ListenerTLSConfig{
+				Enabled:    true,
+				ServerName: host,
 			},
+		})
+	}
+
+	if preset == "mixed" {
+		listeners = append(listeners, trectacore.ListenerConfig{
+			Name:   "mixed",
+			Type:   "mixed",
+			Listen: listenAddr,
 		})
 	}
 
@@ -335,7 +500,7 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 		if err := os.WriteFile(outPath, yamlBytes, 0o600); err != nil {
 			return fmt.Errorf("write %s: %w", outPath, err)
 		}
-		fmt.Fprintf(infoOut, "Wrote %s (mode=%s)\n", outPath, mode)
+		fmt.Fprintf(infoOut, "Wrote %s (mode=%s, preset=%s)\n", outPath, mode, preset)
 	}
 
 	if len(shareItems) > 0 {
@@ -444,76 +609,18 @@ func generateBase64Key(numBytes int) (string, error) {
 	return base64.StdEncoding.EncodeToString(b), nil
 }
 
-func resolveAdminAddrAndTLS(flags daemonFlags, cfg *trectacore.Config, resolvedPath string, hasConfig bool) (string, bool) {
-	var flectaAddr string
-	var tlsEnabled bool
+func printUsage() {
+	fmt.Print(`trecta-server - slim headless VPS proxy server
 
-	if hasConfig && strings.TrimSpace(resolvedPath) != "" {
-		if raw, err := os.ReadFile(resolvedPath); err == nil {
-			var doc struct {
-				Flecta struct {
-					HTTP struct {
-						Addr    string `yaml:"addr"`
-						TLS     any    `yaml:"tls"`
-						TLSCert string `yaml:"tls_cert"`
-						TLSKey  string `yaml:"tls_key"`
-					} `yaml:"http"`
-				} `yaml:"flecta"`
-			}
-			if yaml.Unmarshal(raw, &doc) == nil {
-				flectaAddr = strings.TrimSpace(doc.Flecta.HTTP.Addr)
-				if strings.TrimSpace(doc.Flecta.HTTP.TLSCert) != "" && strings.TrimSpace(doc.Flecta.HTTP.TLSKey) != "" {
-					tlsEnabled = true
-				}
-				switch v := doc.Flecta.HTTP.TLS.(type) {
-				case bool:
-					if v {
-						tlsEnabled = true
-					}
-				case map[string]any:
-					if en, ok := v["enabled"].(bool); ok && en {
-						tlsEnabled = true
-					}
-				}
-			}
-		}
-	}
+Usage:
+  trecta-server <command> [flags]
 
-	addr := ""
-	switch {
-	case flags.adminSet:
-		addr = strings.TrimSpace(flags.adminAddr)
-	case flectaAddr != "":
-		addr = flectaAddr
-	case cfg != nil && strings.TrimSpace(cfg.ControlAPIAddr) != "":
-		addr = strings.TrimSpace(cfg.ControlAPIAddr)
-	default:
-		addr = strings.TrimSpace(flags.adminAddr)
-	}
-	if addr == "" {
-		addr = "127.0.0.1:9091"
-	}
-	return addr, tlsEnabled
-}
-
-func isLoopbackListenAddr(addr string) bool {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return true
-	}
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	host = strings.Trim(host, "[]")
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.IsLoopback()
-	}
-	return false
+Commands:
+  serve       Start headless VPS proxy listeners and admin/health HTTP endpoints
+  validate    Validate trecta-server YAML/JSON configuration
+  keygen      Generate cryptographic keys and IDs (reality)
+  server      Bootstrap VPS server configs and client share URIs (init)
+  version     Print trecta-server version
+  help        Show this help message
+`)
 }
