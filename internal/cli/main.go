@@ -39,6 +39,7 @@ import (
 	ivcr "github.com/baibeicha/trecta/internal/vcr"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/geo"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/tun"
 	"github.com/baibeicha/trectacore/xtransports"
 )
@@ -633,7 +634,7 @@ func validateEngineConfig(cfg *trectacore.Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 	builtinGeo, err := geo.Load(geo.Options{
 		DisableBuiltinFallback: cfg.Geo.DisableBuiltinFallback,
@@ -1536,7 +1537,7 @@ func runProbe(args []string) error {
 		return err
 	}
 	geomgr.ApplyDefaultGeoPaths(cfg)
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 	eng, err := trectacore.New(cfg, trectacore.WithTransportRegistry(reg))
 	if err != nil {

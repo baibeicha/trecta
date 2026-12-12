@@ -43,6 +43,7 @@ import (
 	"github.com/baibeicha/trectacore/mitm"
 	"github.com/baibeicha/trectacore/pipeline"
 	"github.com/baibeicha/trectacore/pool"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/process"
 	"github.com/baibeicha/trectacore/router"
 	"github.com/baibeicha/trectacore/tun"
@@ -298,9 +299,9 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 	}
 
 	var engOpts []trectacore.Option
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
-	engOpts = append(engOpts, trectacore.WithTransportRegistry(reg))
+	engOpts = append(engOpts, trectacore.WithTransportRegistry(reg), presets.WithProcessAttribution())
 	if strings.TrimSpace(cfg.ControlAPIAddr) == "" && strings.TrimSpace(opts.AdminAddr) != "" {
 		cfg.ControlAPIAddr = strings.TrimSpace(opts.AdminAddr)
 	}
@@ -313,7 +314,7 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		vcrStore = corevcr.NewRedactingStore(sq)
 		engOpts = append(engOpts, trectacore.WithVCRStore(vcrStore))
 	}
-	inReg := trectacore.DefaultInboundRegistry()
+	inReg := presets.DefaultInboundRegistry()
 	xtransports.RegisterInboundAll(inReg)
 	engOpts = append(engOpts, trectacore.WithInboundRegistry(inReg))
 	if cfg.MITM.Enabled {

@@ -3,14 +3,14 @@ module github.com/baibeicha/trecta
 go 1.27.5
 
 require (
-	github.com/baibeicha/flecta v0.1.0-b.4
+	github.com/baibeicha/flecta v0.2.0-b.2
 	github.com/baibeicha/flecta/config/yaml v0.1.0-b.1
 	github.com/baibeicha/flecta/db/sqlite v0.1.0-b.1
 	github.com/baibeicha/flecta/goatui v0.1.0-b.2
 	github.com/baibeicha/goatui v0.1.0-b.1
-	github.com/baibeicha/trectacore v0.1.0-b.5
-	github.com/baibeicha/trectacore/tun v0.1.0-b.4
-	github.com/baibeicha/trectacore/xtransports v0.1.0-b.5
+	github.com/baibeicha/trectacore v0.3.0-b.1
+	github.com/baibeicha/trectacore/tun v0.3.0-b.1
+	github.com/baibeicha/trectacore/xtransports v0.3.0-b.1
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -31,9 +31,9 @@ require (
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20251023183803-a4bb9ffd2546 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect

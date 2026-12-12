@@ -19,7 +19,6 @@ import (
 	"github.com/baibeicha/trecta/internal/daemon"
 	"github.com/baibeicha/trectacore"
 	"github.com/baibeicha/trectacore/pipeline"
-	"github.com/baibeicha/trectacore/process"
 	"github.com/baibeicha/trectacore/router"
 )
 
@@ -620,7 +619,7 @@ func (s *routesScreen) openExplainRouteModal() window.Modal {
 		in := router.Input{
 			Host:    strings.TrimSpace(m["host"].value),
 			Port:    port,
-			Process: process.Info{Name: strings.TrimSpace(m["process"].value)},
+			Process: router.ProcessInfo{Name: strings.TrimSpace(m["process"].value)},
 			Subject: pipeline.Subject{ID: strings.TrimSpace(m["subject"].value)},
 			Method:  strings.TrimSpace(m["method"].value),
 		}

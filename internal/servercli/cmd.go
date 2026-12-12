@@ -27,6 +27,7 @@ import (
 	"github.com/baibeicha/trecta/internal/serverrt"
 	"github.com/baibeicha/trecta/internal/share"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/xtransports"
 	"github.com/baibeicha/trectacore/xtransports/reality"
 	"gopkg.in/yaml.v3"
@@ -167,9 +168,9 @@ func runValidate(args []string) error {
 }
 
 func validateEngineConfig(cfg *trectacore.Config) error {
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
-	inReg := trectacore.DefaultInboundRegistry()
+	inReg := presets.DefaultInboundRegistry()
 	xtransports.RegisterInboundAll(inReg)
 	eng, err := trectacore.New(cfg,
 		trectacore.WithTransportRegistry(reg),

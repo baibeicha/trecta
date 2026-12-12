@@ -22,6 +22,7 @@ import (
 	"github.com/baibeicha/flecta/web/metrics"
 	"github.com/baibeicha/trecta/internal/config"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/xtransports"
 )
 
@@ -169,10 +170,10 @@ func New(opts Options) (*Runner, error) {
 		}
 	}
 
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 
-	inReg := trectacore.DefaultInboundRegistry()
+	inReg := presets.DefaultInboundRegistry()
 	xtransports.RegisterInboundAll(inReg)
 
 	eng, err := trectacore.New(

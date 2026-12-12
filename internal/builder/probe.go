@@ -10,6 +10,7 @@ import (
 
 	"github.com/baibeicha/trecta/internal/sub"
 	"github.com/baibeicha/trectacore"
+	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/transport"
 	"github.com/baibeicha/trectacore/xtransports"
 )
@@ -114,7 +115,7 @@ func ProbeCandidates(ctx context.Context, candidates []sub.LoadedCandidate, opts
 		return summary
 	}
 
-	reg := trectacore.DefaultRegistry()
+	reg := presets.DefaultRegistry()
 	xtransports.RegisterAll(reg)
 
 	results := runConcurrentProbe(ctx, reg, stage2, opts)
