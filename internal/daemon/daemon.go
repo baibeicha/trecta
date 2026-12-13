@@ -46,6 +46,7 @@ import (
 	"github.com/baibeicha/trectacore/presets"
 	"github.com/baibeicha/trectacore/process"
 	"github.com/baibeicha/trectacore/router"
+	"github.com/baibeicha/trectacore/ssrf"
 	"github.com/baibeicha/trectacore/tun"
 	corevcr "github.com/baibeicha/trectacore/vcr"
 	"github.com/baibeicha/trectacore/xtransports"
@@ -66,11 +67,12 @@ type Options struct {
 	VCRMode          string
 	VCRDB            string
 	AutostartManager *autostart.Manager
-	AdminToken       string
-	ShutdownToken    string
-	ShutdownFunc     func()
-	LogBuffer        *fgui.LogBuffer
-	Metrics          *metrics.Registry
+	AdminToken          string
+	ShutdownToken       string
+	ShutdownFunc        func()
+	AllowedExtensionIDs []string
+	LogBuffer           *fgui.LogBuffer
+	Metrics             *metrics.Registry
 }
 
 // SettingsSnapshot represents all live-tunable modes and configuration values
@@ -234,10 +236,11 @@ type Daemon struct {
 	runCtx           context.Context
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
-	adminToken       string
-	shutdownToken    string
-	shutdownFn       func()
-	logBuf           *fgui.LogBuffer
+	adminToken          string
+	shutdownToken       string
+	shutdownFn          func()
+	allowedExtensionIDs []string
+	logBuf              *fgui.LogBuffer
 	metricsReg       *metrics.Registry
 
 	probeMu       sync.RWMutex
@@ -359,10 +362,11 @@ func New(opts Options, bus *events.Bus, log *slog.Logger) (*Daemon, error) {
 		latencies:     make(map[string]trectacore.ProbeResult),
 		subStatuses:   syncSubStatuses(nil, cfg.Subscriptions),
 		subWakeCh:     make(chan struct{}, 1),
-		adminToken:    strings.TrimSpace(opts.AdminToken),
-		shutdownToken: opts.ShutdownToken,
-		shutdownFn:    opts.ShutdownFunc,
-		logBuf:        opts.LogBuffer,
+		adminToken:          strings.TrimSpace(opts.AdminToken),
+		shutdownToken:       opts.ShutdownToken,
+		shutdownFn:          opts.ShutdownFunc,
+		allowedExtensionIDs: append([]string(nil), opts.AllowedExtensionIDs...),
+		logBuf:              opts.LogBuffer,
 		metricsReg:    opts.Metrics,
 	}, nil
 }
@@ -736,7 +740,7 @@ func (d *Daemon) SettingsInfo() SettingsSnapshot {
 		OverridePath:    config.OverridePath(cfgPath),
 		EnvPath:         envPath,
 		Mode:            d.engine.Mode(),
-		Listeners:       append([]trectacore.ListenerConfig(nil), cfg.Listeners...),
+		Listeners:       redactListeners(cfg.Listeners),
 		DefaultOutbound: cfg.DefaultOutbound,
 		SSRF: trectacore.SSRFConfig{
 			DenyPrivateNetworks: cfg.SSRF.DenyPrivateNetworks,
@@ -1001,7 +1005,7 @@ func (d *Daemon) ApplySettingsUpdate(patch SettingsSnapshot) error {
 
 	next := *base
 	if len(patch.Listeners) > 0 {
-		next.Listeners = append([]trectacore.ListenerConfig(nil), patch.Listeners...)
+		next.Listeners = mergeListenerSecrets(patch.Listeners, base.Listeners)
 	}
 	if strings.TrimSpace(patch.DefaultOutbound) != "" {
 		next.DefaultOutbound = strings.TrimSpace(patch.DefaultOutbound)
@@ -1454,39 +1458,68 @@ func (d *Daemon) SwitchConfig(targetPath string) (SettingsSnapshot, error) {
 	if d.envExplicit {
 		explicitEnv = d.envPath
 	}
+	var allowCIDRs, denyCIDRs []string
+	if d.cfg != nil {
+		allowCIDRs = append([]string(nil), d.cfg.SSRF.AllowCIDRs...)
+		denyCIDRs = append([]string(nil), d.cfg.SSRF.DenyCIDRs...)
+	}
 	d.mu.Unlock()
 
 	resolvedPath := targetPath
 	if config.IsRemoteURL(targetPath) {
-		cachedPath, err := config.MaterializeRemoteConfig(context.Background(), targetPath, nil)
+		guard, err := ssrf.NewGuard(ssrf.Policy{
+			DenyPrivateNetworks: true,
+			AllowCIDRs:          allowCIDRs,
+			DenyCIDRs:           denyCIDRs,
+		})
+		if err != nil {
+			return SettingsSnapshot{}, fmt.Errorf("daemon: invalid ssrf policy for remote config: %w", err)
+		}
+		client := &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				DialContext: (&net.Dialer{
+					Timeout: 10 * time.Second,
+					Control: guard.DialerControl(),
+				}).DialContext,
+				DisableKeepAlives: true,
+			},
+		}
+		cachedPath, err := config.MaterializeRemoteConfig(context.Background(), targetPath, client)
 		if err != nil {
 			return SettingsSnapshot{}, err
 		}
 		resolvedPath = cachedPath
-	} else if !filepath.IsAbs(resolvedPath) {
-		if _, err := os.Stat(resolvedPath); err != nil {
-			matched := ""
-			for _, entry := range config.DiscoverConfigs(currentPath) {
-				if entry.Name == targetPath || (runtime.GOOS == "windows" && strings.EqualFold(entry.Name, targetPath)) {
-					matched = entry.Path
-					break
+	} else {
+		if !filepath.IsAbs(resolvedPath) {
+			if _, err := os.Stat(resolvedPath); err != nil {
+				matched := ""
+				for _, entry := range config.DiscoverConfigs(currentPath) {
+					if entry.Name == targetPath || (runtime.GOOS == "windows" && strings.EqualFold(entry.Name, targetPath)) {
+						matched = entry.Path
+						break
+					}
 				}
-			}
-			if matched != "" {
-				resolvedPath = matched
-			} else if currentPath != "" {
-				candidate := filepath.Join(filepath.Dir(currentPath), targetPath)
-				if _, err := os.Stat(candidate); err == nil {
-					resolvedPath = candidate
+				if matched != "" {
+					resolvedPath = matched
+				} else if currentPath != "" {
+					candidate := filepath.Join(filepath.Dir(currentPath), targetPath)
+					if _, err := os.Stat(candidate); err == nil {
+						resolvedPath = candidate
+					}
 				}
 			}
 		}
-	}
 
-	if abs, err := filepath.Abs(resolvedPath); err == nil {
-		resolvedPath = abs
-	} else {
-		resolvedPath = filepath.Clean(resolvedPath)
+		if abs, err := filepath.Abs(resolvedPath); err == nil {
+			resolvedPath = abs
+		} else {
+			resolvedPath = filepath.Clean(resolvedPath)
+		}
+
+		if err := validateLocalConfigPath(resolvedPath, currentPath); err != nil {
+			return SettingsSnapshot{}, err
+		}
 	}
 
 	info, err := os.Stat(resolvedPath)
@@ -1949,6 +1982,7 @@ func (d *Daemon) adminAuthMiddleware() web.Middleware {
 
 // Routes registers the Control API endpoints on the flecta web router.
 func (d *Daemon) Routes(r *web.Router) {
+	r.Use(config.CSRFMiddleware(d.isAllowedExtensionOrigin))
 	if d.adminToken != "" {
 		r.Use(d.adminAuthMiddleware())
 	}
@@ -2258,6 +2292,9 @@ func (d *Daemon) Routes(r *web.Router) {
 			}
 			rawCreds := strings.TrimSpace(strings.ToLower(q.Get("include_creds")))
 			includeCreds = rawCreds == "1" || rawCreds == "true" || rawCreds == "yes"
+			if includeCreds && config.IsCrossSiteOrForeignOrigin(req, d.isAllowedExtensionOrigin) {
+				return share.Bundle{}, web.Forbidden("cross-origin credential share rejected")
+			}
 		}
 		return share.BuildBundleWithOptions(d.Config(), adminHost, host, includeCreds), nil
 	})
@@ -2770,4 +2807,219 @@ func isLoopbackRemoteAddr(remote string) bool {
 		return ip.Unmap().IsLoopback()
 	}
 	return strings.EqualFold(s, "localhost")
+}
+
+func redactListeners(listeners []trectacore.ListenerConfig) []trectacore.ListenerConfig {
+	if len(listeners) == 0 {
+		return nil
+	}
+	out := make([]trectacore.ListenerConfig, len(listeners))
+	for i, ln := range listeners {
+		if ln.Password != "" {
+			ln.Password = "***"
+		}
+		if ln.PreSharedKey != "" {
+			ln.PreSharedKey = "***"
+		}
+		if len(ln.Users) > 0 {
+			ln.Users = redactListenerUsers(ln.Users)
+		}
+		if ln.Auth != nil {
+			authCopy := *ln.Auth
+			if len(authCopy.Users) > 0 {
+				authCopy.Users = redactListenerUsers(authCopy.Users)
+			}
+			if len(authCopy.Tokens) > 0 {
+				tokens := make([]string, len(authCopy.Tokens))
+				for j, tok := range authCopy.Tokens {
+					if tok != "" {
+						tokens[j] = "***"
+					}
+				}
+				authCopy.Tokens = tokens
+			}
+			ln.Auth = &authCopy
+		}
+		if ln.TLS != nil {
+			tlsCopy := *ln.TLS
+			if tlsCopy.KeyPEM != "" {
+				tlsCopy.KeyPEM = "***"
+			}
+			ln.TLS = &tlsCopy
+		}
+		if ln.Reality != nil {
+			realityCopy := *ln.Reality
+			if realityCopy.PrivateKey != "" {
+				realityCopy.PrivateKey = "***"
+			}
+			ln.Reality = &realityCopy
+		}
+		out[i] = ln
+	}
+	return out
+}
+
+func redactListenerUsers(users []trectacore.ListenerUserConfig) []trectacore.ListenerUserConfig {
+	out := make([]trectacore.ListenerUserConfig, len(users))
+	for i, u := range users {
+		if u.Password != "" {
+			u.Password = "***"
+		}
+		if u.Token != "" {
+			u.Token = "***"
+		}
+		if u.UUID != "" {
+			u.UUID = "***"
+		}
+		out[i] = u
+	}
+	return out
+}
+
+func mergeListenerSecrets(patch, base []trectacore.ListenerConfig) []trectacore.ListenerConfig {
+	byKey := make(map[string]trectacore.ListenerConfig, len(base))
+	for _, ln := range base {
+		if ln.Name != "" {
+			byKey["name:"+ln.Name] = ln
+		} else if ln.Listen != "" {
+			byKey["listen:"+ln.Listen] = ln
+		}
+	}
+	merged := make([]trectacore.ListenerConfig, len(patch))
+	for i, ln := range patch {
+		prev, ok := byKey["name:"+ln.Name]
+		if !ok && ln.Name == "" && ln.Listen != "" {
+			prev, ok = byKey["listen:"+ln.Listen]
+		}
+		if ok {
+			if ln.Password == "" || ln.Password == "***" {
+				ln.Password = prev.Password
+			}
+			if ln.PreSharedKey == "" || ln.PreSharedKey == "***" {
+				ln.PreSharedKey = prev.PreSharedKey
+			}
+			if len(ln.Users) > 0 && len(prev.Users) > 0 {
+				ln.Users = mergeListenerUsersSecrets(ln.Users, prev.Users)
+			}
+			if ln.Auth != nil && prev.Auth != nil {
+				authCopy := *ln.Auth
+				if len(authCopy.Users) > 0 && len(prev.Auth.Users) > 0 {
+					authCopy.Users = mergeListenerUsersSecrets(authCopy.Users, prev.Auth.Users)
+				}
+				if len(authCopy.Tokens) > 0 && len(prev.Auth.Tokens) > 0 {
+					tokens := make([]string, len(authCopy.Tokens))
+					copy(tokens, authCopy.Tokens)
+					for j, tok := range tokens {
+						if (tok == "" || tok == "***") && j < len(prev.Auth.Tokens) {
+							tokens[j] = prev.Auth.Tokens[j]
+						}
+					}
+					authCopy.Tokens = tokens
+				}
+				ln.Auth = &authCopy
+			}
+			if ln.TLS != nil && prev.TLS != nil {
+				tlsCopy := *ln.TLS
+				if tlsCopy.KeyPEM == "" || tlsCopy.KeyPEM == "***" {
+					tlsCopy.KeyPEM = prev.TLS.KeyPEM
+				}
+				ln.TLS = &tlsCopy
+			}
+			if ln.Reality != nil && prev.Reality != nil {
+				realityCopy := *ln.Reality
+				if realityCopy.PrivateKey == "" || realityCopy.PrivateKey == "***" {
+					realityCopy.PrivateKey = prev.Reality.PrivateKey
+				}
+				ln.Reality = &realityCopy
+			}
+		}
+		merged[i] = ln
+	}
+	return merged
+}
+
+func mergeListenerUsersSecrets(patch, base []trectacore.ListenerUserConfig) []trectacore.ListenerUserConfig {
+	byID := make(map[string]trectacore.ListenerUserConfig, len(base))
+	for _, u := range base {
+		if u.Username != "" {
+			byID["user:"+u.Username] = u
+		} else if u.ID != "" {
+			byID["id:"+u.ID] = u
+		}
+	}
+	out := make([]trectacore.ListenerUserConfig, len(patch))
+	for i, u := range patch {
+		prev, ok := byID["user:"+u.Username]
+		if !ok && u.ID != "" {
+			prev, ok = byID["id:"+u.ID]
+		}
+		if !ok && i < len(base) {
+			prev, ok = base[i], true
+		}
+		if ok {
+			if u.Password == "" || u.Password == "***" {
+				u.Password = prev.Password
+			}
+			if u.Token == "" || u.Token == "***" {
+				u.Token = prev.Token
+			}
+			if u.UUID == "" || u.UUID == "***" {
+				u.UUID = prev.UUID
+			}
+		}
+		out[i] = u
+	}
+	return out
+}
+
+func validateLocalConfigPath(resolvedPath, currentPath string) error {
+	switch strings.ToLower(filepath.Ext(resolvedPath)) {
+	case ".yaml", ".yml", ".json":
+	default:
+		return fmt.Errorf("daemon: config %q must have .yaml, .yml, or .json extension", resolvedPath)
+	}
+
+	var allowedDirs []string
+	if strings.TrimSpace(currentPath) != "" {
+		allowedDirs = append(allowedDirs, filepath.Dir(currentPath))
+	}
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		allowedDirs = append(allowedDirs, wd)
+	}
+	if userDir, err := os.UserConfigDir(); err == nil && userDir != "" {
+		allowedDirs = append(allowedDirs, filepath.Join(userDir, "trecta"))
+	}
+	if cacheDir := config.RemoteConfigCacheDir(); cacheDir != "" {
+		allowedDirs = append(allowedDirs, cacheDir)
+	}
+
+	targetDir := filepath.Dir(resolvedPath)
+	evalTargetDir := targetDir
+	if evalPath, err := filepath.EvalSymlinks(resolvedPath); err == nil {
+		evalTargetDir = filepath.Dir(evalPath)
+	}
+
+	for _, dir := range allowedDirs {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		evalDir := absDir
+		if ed, err := filepath.EvalSymlinks(absDir); err == nil {
+			evalDir = ed
+		}
+		if sameConfigDir(targetDir, absDir) && sameConfigDir(evalTargetDir, evalDir) {
+			return nil
+		}
+	}
+	return fmt.Errorf("daemon: config path %q is outside allowed configuration directories", resolvedPath)
+}
+
+func sameConfigDir(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }

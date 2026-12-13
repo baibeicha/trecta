@@ -102,10 +102,10 @@ func BuildApp(opts Options, extra ...any) (*flecta.App, error) {
 		listenAddr = opts.ListenAddr
 	}
 
-	effectiveAdmin, tlsEnabled := config.ResolveAdminAddrAndTLS(opts.AdminAddr, opts.AdminSet, cfg, resolvedPath, hasConfig)
+	effectiveAdmin, _ := config.ResolveAdminAddrAndTLS(opts.AdminAddr, opts.AdminSet, cfg, resolvedPath, hasConfig)
 	adminToken := strings.TrimSpace(opts.AdminToken)
-	if !config.IsLoopbackListenAddr(effectiveAdmin) && adminToken == "" && !tlsEnabled {
-		return nil, fmt.Errorf("refusing to bind Control API to non-loopback address %q without --admin-token (or TRECTA_ADMIN_TOKEN) or flecta.http.tls", effectiveAdmin)
+	if !config.IsLoopbackListenAddr(effectiveAdmin) && adminToken == "" {
+		return nil, fmt.Errorf("refusing to bind Control API to non-loopback address %q without --admin-token (or TRECTA_ADMIN_TOKEN)", effectiveAdmin)
 	}
 
 	web.Enable()
@@ -410,6 +410,7 @@ func (r *Runner) adminAuthMiddleware() web.Middleware {
 
 // Routes registers the headless server Control API endpoints on the flecta router.
 func (r *Runner) Routes(router *web.Router) {
+	router.Use(config.CSRFMiddleware(nil))
 	if r.adminToken != "" {
 		router.Use(r.adminAuthMiddleware())
 	}

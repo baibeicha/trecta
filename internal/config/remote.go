@@ -135,6 +135,11 @@ func remoteSourceSidecarPath(localPath string) string {
 	return strings.TrimSuffix(localPath, ext) + ".source"
 }
 
+// RemoteConfigCacheDir returns the directory where downloaded remote configs are cached.
+func RemoteConfigCacheDir() string {
+	return remoteConfigCacheDir()
+}
+
 func remoteConfigCacheDir() string {
 	if dir := strings.TrimSpace(os.Getenv("TRECTA_CACHE_DIR")); dir != "" {
 		return filepath.Join(dir, "remote")

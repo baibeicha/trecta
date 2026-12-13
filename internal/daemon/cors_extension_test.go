@@ -23,6 +23,10 @@ func TestDaemonExtensionCORSPreflightAndHeaders(t *testing.T) {
 			ListenAddr:     "127.0.0.1:0",
 			ListenOverride: true,
 			Config:         trectacore.DefaultConfig(),
+			AllowedExtensionIDs: []string{
+				"abcdefghijklmnopabcdefghijklmnop",
+				"12345678-1234-1234-1234-1234567890ab",
+			},
 		}),
 		flecta.Of(New),
 	)
@@ -110,5 +114,32 @@ func TestDaemonExtensionCORSPreflightAndHeaders(t *testing.T) {
 	_ = webResp.Body.Close()
 	if got := webResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("unexpected Allow-Origin for web origin: %q", got)
+	}
+
+	// 4. Unpinned extension origin must NOT receive Access-Control-Allow-Origin
+	unpinnedReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/health", nil)
+	if err != nil {
+		t.Fatalf("NewRequest unpinned extension origin: %v", err)
+	}
+	unpinnedReq.Header.Set("Origin", "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+	unpinnedResp, err := client.Do(unpinnedReq)
+	if err != nil {
+		t.Fatalf("GET unpinned extension origin: %v", err)
+	}
+	_ = unpinnedResp.Body.Close()
+	if got := unpinnedResp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("unexpected Allow-Origin for unpinned extension origin: %q", got)
+	}
+}
+
+func TestDaemonExtensionCORSRejectsByDefaultAndAllowsOptInWildcard(t *testing.T) {
+	if isAllowedExtensionOriginWithList("chrome-extension://abcdefghijklmnopabcdefghijklmnop", nil) {
+		t.Fatal("expected empty allowlist to reject extension origin")
+	}
+	if isAllowedExtensionOriginWithList("moz-extension://12345678-1234-1234-1234-1234567890ab", nil) {
+		t.Fatal("expected empty allowlist to reject moz-extension origin")
+	}
+	if !isAllowedExtensionOriginWithList("chrome-extension://abcdefghijklmnopabcdefghijklmnop", []string{"*"}) {
+		t.Fatal("expected explicit wildcard '*' to allow valid extension origin")
 	}
 }

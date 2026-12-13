@@ -235,6 +235,7 @@ func TestRemoteURLSwitchAndReloadAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.SSRF.AllowCIDRs = append(cfg.SSRF.AllowCIDRs, "127.0.0.1/32")
 	web.Enable()
 	app := flecta.New(
 		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
@@ -271,5 +272,75 @@ func TestRemoteURLSwitchAndReloadAPI(t *testing.T) {
 	}
 	if got := d.Config().DefaultOutbound; got != "rem-two" {
 		t.Fatalf("expected refreshed DefaultOutbound=rem-two, got %q", got)
+	}
+}
+
+func TestSwitchConfigPathAndSSRFRejection(t *testing.T) {
+	t.Setenv("TRECTA_CACHE_DIR", t.TempDir())
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	localPath := filepath.Join(allowedDir, "active.yaml")
+	outsidePath := filepath.Join(outsideDir, "secret.yaml")
+	if err := os.WriteFile(localPath, []byte("trecta:\n  version: 1\n  default_outbound: direct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsidePath, []byte("trecta:\n  version: 1\n  default_outbound: direct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/yaml")
+		_, _ = w.Write([]byte("trecta:\n  version: 1\n  default_outbound: direct\n"))
+	}))
+	defer remoteSrv.Close()
+
+	cfg, err := config.Load(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	web.Enable()
+	app := flecta.New(
+		flecta.Set("flecta.http.addr", "127.0.0.1:0"),
+		flecta.Value(Options{
+			ListenAddr: "127.0.0.1:0",
+			ConfigPath: localPath,
+			Config:     cfg,
+		}),
+		flecta.Of(New),
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Build(ctx); err != nil {
+		t.Fatalf("app.Build: %v", err)
+	}
+	defer func() { _ = app.Close(context.Background()) }()
+
+	d, err := app.Container().Resolve[*Daemon]()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Path outside allowed directories must be rejected.
+	if _, err := d.SwitchConfig(outsidePath); err == nil {
+		t.Fatalf("expected SwitchConfig to reject path outside allowed dirs: %s", outsidePath)
+	}
+	// 2. Path traversal escaping allowed directory must be rejected.
+	relTraversal, err := filepath.Rel(allowedDir, outsidePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SwitchConfig(relTraversal); err == nil {
+		t.Fatalf("expected SwitchConfig to reject path traversal %q", relTraversal)
+	}
+	// 3. Loopback/private/metadata remote URLs must be rejected via SSRF guard.
+	for _, blockedURL := range []string{
+		remoteSrv.URL + "/remote.yaml",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/config.yaml",
+	} {
+		if _, err := d.SwitchConfig(blockedURL); err == nil {
+			t.Fatalf("expected SwitchConfig to reject SSRF URL %q", blockedURL)
+		}
 	}
 }
