@@ -177,6 +177,9 @@ func TestServerInitPresets(t *testing.T) {
 
 func TestParseServeFlagsEnvFallback(t *testing.T) {
 	t.Setenv("TRECTA_ADMIN_TOKEN", "env-secret-99")
+	t.Setenv("TRECTA_ADMIN_CERT", "/tmp/env-cert.pem")
+	t.Setenv("TRECTA_ADMIN_KEY", "/tmp/env-key.pem")
+	t.Setenv("TRECTA_ADMIN_CLIENT_CA", "/tmp/env-ca.pem")
 	opts, err := parseServeFlags([]string{
 		"--listen", "127.0.0.1:0",
 		"--admin", "0.0.0.0:9091",
@@ -186,5 +189,37 @@ func TestParseServeFlagsEnvFallback(t *testing.T) {
 	}
 	if opts.AdminToken != "env-secret-99" {
 		t.Fatalf("expected AdminToken from env, got %q", opts.AdminToken)
+	}
+	if opts.AdminCertPath != "/tmp/env-cert.pem" {
+		t.Fatalf("expected AdminCertPath from env, got %q", opts.AdminCertPath)
+	}
+	if opts.AdminKeyPath != "/tmp/env-key.pem" {
+		t.Fatalf("expected AdminKeyPath from env, got %q", opts.AdminKeyPath)
+	}
+	if opts.AdminClientCAPath != "/tmp/env-ca.pem" {
+		t.Fatalf("expected AdminClientCAPath from env, got %q", opts.AdminClientCAPath)
+	}
+}
+
+func TestParseServeFlagsTLSFlagsOverrideEnv(t *testing.T) {
+	t.Setenv("TRECTA_ADMIN_CERT", "/tmp/env-cert.pem")
+	t.Setenv("TRECTA_ADMIN_KEY", "/tmp/env-key.pem")
+	t.Setenv("TRECTA_ADMIN_CLIENT_CA", "/tmp/env-ca.pem")
+	opts, err := parseServeFlags([]string{
+		"--admin-cert", "/etc/trecta/admin.crt",
+		"--admin-key", "/etc/trecta/admin.key",
+		"--admin-client-ca", "/etc/trecta/client-ca.crt",
+	})
+	if err != nil {
+		t.Fatalf("parseServeFlags: %v", err)
+	}
+	if opts.AdminCertPath != "/etc/trecta/admin.crt" {
+		t.Fatalf("AdminCertPath = %q, want /etc/trecta/admin.crt", opts.AdminCertPath)
+	}
+	if opts.AdminKeyPath != "/etc/trecta/admin.key" {
+		t.Fatalf("AdminKeyPath = %q, want /etc/trecta/admin.key", opts.AdminKeyPath)
+	}
+	if opts.AdminClientCAPath != "/etc/trecta/client-ca.crt" {
+		t.Fatalf("AdminClientCAPath = %q, want /etc/trecta/client-ca.crt", opts.AdminClientCAPath)
 	}
 }

@@ -81,6 +81,9 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 	listenAddr := fs.String("listen", ":443", "proxy listen address")
 	adminAddr := fs.String("admin", "127.0.0.1:9091", "Control API / flecta HTTP listen address")
 	adminToken := fs.String("admin-token", "", "Admin API auth token (or set TRECTA_ADMIN_TOKEN)")
+	adminCert := fs.String("admin-cert", "", "Control API TLS certificate PEM path (or set TRECTA_ADMIN_CERT)")
+	adminKey := fs.String("admin-key", "", "Control API TLS private key PEM path (or set TRECTA_ADMIN_KEY)")
+	adminClientCA := fs.String("admin-client-ca", "", "Control API client CA PEM path for mTLS (or set TRECTA_ADMIN_CLIENT_CA)")
 	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32 (dev only)")
 	if err := fs.Parse(args); err != nil {
 		return serverrt.Options{}, err
@@ -90,14 +93,29 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_TOKEN"))
 	}
+	certPath := strings.TrimSpace(*adminCert)
+	if certPath == "" {
+		certPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_CERT"))
+	}
+	keyPath := strings.TrimSpace(*adminKey)
+	if keyPath == "" {
+		keyPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_KEY"))
+	}
+	clientCAPath := strings.TrimSpace(*adminClientCA)
+	if clientCAPath == "" {
+		clientCAPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_CLIENT_CA"))
+	}
 
 	opts := serverrt.Options{
-		ConfigPath: *cfgPath,
-		EnvPath:    *envPath,
-		ListenAddr: *listenAddr,
-		AdminAddr:  *adminAddr,
-		AdminToken: token,
-		AllowLocal: *allowLocal,
+		ConfigPath:        *cfgPath,
+		EnvPath:           *envPath,
+		ListenAddr:        *listenAddr,
+		AdminAddr:         *adminAddr,
+		AdminToken:        token,
+		AdminCertPath:     certPath,
+		AdminKeyPath:      keyPath,
+		AdminClientCAPath: clientCAPath,
+		AllowLocal:        *allowLocal,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {

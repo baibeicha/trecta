@@ -4,6 +4,7 @@ package serverrt
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,29 +31,34 @@ import (
 
 // Options configures the headless VPS server runtime.
 type Options struct {
-	ConfigPath     string
-	EnvPath        string
-	EnvExplicit    bool
-	ListenAddr     string
-	ListenOverride bool
-	AdminAddr      string
-	AdminSet       bool
-	AdminToken     string
-	AllowLocal     bool
-	Config         *trectacore.Config
-	Logger         *slog.Logger
+	ConfigPath        string
+	EnvPath           string
+	EnvExplicit       bool
+	ListenAddr        string
+	ListenOverride    bool
+	AdminAddr         string
+	AdminSet          bool
+	AdminToken        string
+	AdminCertPath     string
+	AdminKeyPath      string
+	AdminClientCAPath string
+	AllowLocal        bool
+	Config            *trectacore.Config
+	Logger            *slog.Logger
 }
 
 // Runner manages the headless trectacore.Engine, proxy listeners, health checks,
-// and protected reload endpoint.
+// and protected Control API endpoints.
 type Runner struct {
-	engine      *trectacore.Engine
-	configPath  string
-	envPath     string
-	envExplicit bool
-	adminToken  string
-	listenAddrs []string
-	log         *slog.Logger
+	engine       *trectacore.Engine
+	configPath   string
+	envPath      string
+	envExplicit  bool
+	adminToken   string
+	clientCAPool *x509.CertPool
+	listenAddrs  []string
+	startedAt    time.Time
+	log          *slog.Logger
 
 	mu           sync.Mutex
 	cfg          *trectacore.Config
@@ -102,17 +110,27 @@ func BuildApp(opts Options, extra ...any) (*flecta.App, error) {
 		listenAddr = opts.ListenAddr
 	}
 
-	effectiveAdmin, _ := config.ResolveAdminAddrAndTLS(opts.AdminAddr, opts.AdminSet, cfg, resolvedPath, hasConfig)
+	effectiveAdmin, tlsEnabled := config.ResolveAdminAddrAndTLS(opts.AdminAddr, opts.AdminSet, cfg, resolvedPath, hasConfig)
 	adminToken := strings.TrimSpace(opts.AdminToken)
 	if !config.IsLoopbackListenAddr(effectiveAdmin) && adminToken == "" {
 		return nil, fmt.Errorf("refusing to bind Control API to non-loopback address %q without --admin-token (or TRECTA_ADMIN_TOKEN)", effectiveAdmin)
+	}
+
+	adminCert := strings.TrimSpace(opts.AdminCertPath)
+	adminKey := strings.TrimSpace(opts.AdminKeyPath)
+	adminClientCA := strings.TrimSpace(opts.AdminClientCAPath)
+	if (adminCert != "" && adminKey == "") || (adminCert == "" && adminKey != "") {
+		return nil, errors.New("serverrt: --admin-cert and --admin-key must be set together")
+	}
+	if adminClientCA != "" && !tlsEnabled && (adminCert == "" || adminKey == "") {
+		return nil, errors.New("serverrt: --admin-client-ca requires TLS (--admin-cert/--admin-key or flecta.http.tls_cert/tls_key)")
 	}
 
 	web.Enable()
 	health.Enable()
 	metrics.Enable()
 
-	flectaOpts := make([]any, 0, 8+len(extra))
+	flectaOpts := make([]any, 0, 10+len(extra))
 	flectaOpts = append(flectaOpts, flecta.Set("flecta.metrics.enabled", true))
 	if hasConfig {
 		for _, o := range config.FlectaOptions(resolvedPath) {
@@ -125,6 +143,12 @@ func BuildApp(opts Options, extra ...any) (*flecta.App, error) {
 			addr = "127.0.0.1:9091"
 		}
 		flectaOpts = append(flectaOpts, flecta.Set("flecta.http.addr", addr))
+	}
+	if adminCert != "" && adminKey != "" {
+		flectaOpts = append(flectaOpts,
+			flecta.Set("flecta.http.tls_cert", adminCert),
+			flecta.Set("flecta.http.tls_key", adminKey),
+		)
 	}
 
 	runnerOpts := opts
@@ -190,15 +214,32 @@ func New(opts Options) (*Runner, error) {
 		log = slog.Default()
 	}
 
+	var clientCAPool *x509.CertPool
+	if caPath := strings.TrimSpace(opts.AdminClientCAPath); caPath != "" {
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			_ = eng.Shutdown(context.Background())
+			return nil, fmt.Errorf("serverrt: read admin client CA %q: %w", caPath, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			_ = eng.Shutdown(context.Background())
+			return nil, fmt.Errorf("serverrt: admin client CA %q contains no valid certificates", caPath)
+		}
+		clientCAPool = pool
+	}
+
 	return &Runner{
-		engine:      eng,
-		configPath:  opts.ConfigPath,
-		envPath:     opts.EnvPath,
-		envExplicit: opts.EnvExplicit,
-		adminToken:  strings.TrimSpace(opts.AdminToken),
-		listenAddrs: listenAddrs,
-		log:         log,
-		cfg:         cfg,
+		engine:       eng,
+		configPath:   opts.ConfigPath,
+		envPath:      opts.EnvPath,
+		envExplicit:  opts.EnvExplicit,
+		adminToken:   strings.TrimSpace(opts.AdminToken),
+		clientCAPool: clientCAPool,
+		listenAddrs:  listenAddrs,
+		startedAt:    time.Now(),
+		log:          log,
+		cfg:          cfg,
 	}, nil
 }
 
@@ -408,12 +449,163 @@ func (r *Runner) adminAuthMiddleware() web.Middleware {
 	}
 }
 
+func (r *Runner) clientCAMiddleware() web.Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if r.clientCAPool != nil && (strings.HasPrefix(req.URL.Path, "/api/v1/") || req.URL.Path == "/api/v1") {
+				if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
+					web.WriteError(w, req, web.Unauthorized("client certificate required"))
+					return
+				}
+				intermediates := x509.NewCertPool()
+				for _, cert := range req.TLS.PeerCertificates[1:] {
+					intermediates.AddCert(cert)
+				}
+				opts := x509.VerifyOptions{
+					Roots:         r.clientCAPool,
+					Intermediates: intermediates,
+					KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+				}
+				if _, err := req.TLS.PeerCertificates[0].Verify(opts); err != nil {
+					web.WriteError(w, req, web.Unauthorized("invalid client certificate"))
+					return
+				}
+			}
+			next.ServeHTTP(w, req)
+		})
+	}
+}
+
+type statusListener struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Addr string `json:"addr"`
+}
+
+type syncUsersRequest struct {
+	Users     []syncUserEntry `json:"users"`
+	RevokeIDs []string        `json:"revoke_ids"`
+}
+
+type syncUserEntry struct {
+	ID        string   `json:"id"`
+	Username  string   `json:"username"`
+	UUID      string   `json:"uuid"`
+	Password  string   `json:"password"`
+	SSPSK     string   `json:"ss_psk"`
+	MixedPass string   `json:"mixed_pass"`
+	Token     string   `json:"token"`
+	Protocols []string `json:"protocols"`
+}
+
 // Routes registers the headless server Control API endpoints on the flecta router.
 func (r *Runner) Routes(router *web.Router) {
 	router.Use(config.CSRFMiddleware(nil))
+	if r.clientCAPool != nil {
+		router.Use(r.clientCAMiddleware())
+	}
 	if r.adminToken != "" {
 		router.Use(r.adminAuthMiddleware())
 	}
+
+	router.GET("/api/v1/status", func(ctx context.Context) (map[string]any, error) {
+		snap := r.engine.Snapshot()
+		addrs := r.Addrs()
+
+		r.mu.Lock()
+		cfg := r.cfg
+		r.mu.Unlock()
+
+		listeners := make([]statusListener, 0, len(addrs))
+		for i, addr := range addrs {
+			name := fmt.Sprintf("listener-%d", i+1)
+			typ := "mixed"
+			if cfg != nil && i < len(cfg.Listeners) && strings.TrimSpace(cfg.Listeners[i].Listen) != "" {
+				if n := strings.TrimSpace(cfg.Listeners[i].Name); n != "" {
+					name = n
+				}
+				if t := strings.TrimSpace(cfg.Listeners[i].Type); t != "" {
+					typ = t
+				}
+			}
+			listeners = append(listeners, statusListener{
+				Name: name,
+				Type: typ,
+				Addr: addr,
+			})
+		}
+
+		uptime := int64(time.Since(r.startedAt).Seconds())
+		if uptime < 0 {
+			uptime = 0
+		}
+		return map[string]any{
+			"uptime_seconds": uptime,
+			"active_conns":   snap.ActiveConns,
+			"reload_count":   snap.ReloadCount,
+			"listeners":      listeners,
+		}, nil
+	})
+
+	router.GET("/api/v1/users/stats", func(ctx context.Context) (map[string]any, error) {
+		return map[string]any{
+			"users": r.engine.SubjectStats(),
+		}, nil
+	})
+
+	router.PUT("/api/v1/users", func(ctx context.Context) (map[string]any, error) {
+		req := web.Request(ctx)
+		if req == nil || req.Body == nil {
+			return nil, web.BadRequest("missing request body")
+		}
+		var body syncUsersRequest
+		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&body); err != nil {
+			return nil, web.BadRequest("invalid json: " + err.Error())
+		}
+
+		r.mu.Lock()
+		var baseListeners []trectacore.ListenerConfig
+		hasCfgListeners := r.cfg != nil && len(r.cfg.Listeners) > 0
+		if hasCfgListeners {
+			baseListeners = make([]trectacore.ListenerConfig, len(r.cfg.Listeners))
+			copy(baseListeners, r.cfg.Listeners)
+		} else {
+			for i, ln := range r.listeners {
+				baseListeners = append(baseListeners, trectacore.ListenerConfig{
+					Name:   fmt.Sprintf("listener-%d", i+1),
+					Type:   "mixed",
+					Listen: ln.Addr().String(),
+				})
+			}
+		}
+		r.mu.Unlock()
+
+		updatedListeners := buildUpdatedListeners(baseListeners, body.Users)
+		if err := r.engine.UpdateUsers(updatedListeners, nil); err != nil {
+			return nil, web.BadRequest(err.Error())
+		}
+
+		if hasCfgListeners {
+			r.mu.Lock()
+			if r.cfg != nil && len(r.cfg.Listeners) == len(updatedListeners) {
+				r.cfg.Listeners = updatedListeners
+			}
+			r.mu.Unlock()
+		}
+
+		revokedTunnels := 0
+		for _, id := range body.RevokeIDs {
+			if id != "" {
+				revokedTunnels += r.engine.RevokeTenant(id, "")
+			}
+		}
+
+		return map[string]any{
+			"updated_listeners": len(updatedListeners),
+			"active_users":      len(body.Users),
+			"revoked_tunnels":   revokedTunnels,
+		}, nil
+	})
 
 	router.POST("/api/v1/reload", func(ctx context.Context) (map[string]any, error) {
 		req := web.Request(ctx)
@@ -443,4 +635,117 @@ func (r *Runner) Routes(router *web.Router) {
 			"reload_count": r.engine.Snapshot().ReloadCount,
 		}, nil
 	})
+}
+
+func normalizeProtocolType(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "", "http":
+		return "mixed"
+	case "reality":
+		return "vless-reality"
+	case "https":
+		return "https-proxy"
+	default:
+		return strings.ToLower(strings.TrimSpace(t))
+	}
+}
+
+func userMatchesProtocol(u syncUserEntry, normListenerType string) bool {
+	if len(u.Protocols) == 0 {
+		return true
+	}
+	for _, p := range u.Protocols {
+		if normalizeProtocolType(p) == normListenerType {
+			return true
+		}
+	}
+	return false
+}
+
+func buildUpdatedListeners(base []trectacore.ListenerConfig, users []syncUserEntry) []trectacore.ListenerConfig {
+	out := make([]trectacore.ListenerConfig, len(base))
+	for i, lcfg := range base {
+		normType := normalizeProtocolType(lcfg.Type)
+		switch normType {
+		case "vless-reality":
+			lcfg.Users = nil
+			var realityCopy trectacore.RealityConfig
+			if lcfg.Reality != nil {
+				realityCopy = *lcfg.Reality
+				realityCopy.ShortIDs = slices.Clone(lcfg.Reality.ShortIDs)
+				realityCopy.ServerNames = slices.Clone(lcfg.Reality.ServerNames)
+			}
+			realityCopy.UUIDs = nil
+			for _, u := range users {
+				if !userMatchesProtocol(u, normType) || u.UUID == "" {
+					continue
+				}
+				lcfg.Users = append(lcfg.Users, trectacore.ListenerUserConfig{
+					ID:   u.ID,
+					UUID: u.UUID,
+				})
+				realityCopy.UUIDs = append(realityCopy.UUIDs, u.UUID)
+			}
+			lcfg.Reality = &realityCopy
+		case "trojan":
+			lcfg.Users = nil
+			lcfg.Password = ""
+			for _, u := range users {
+				if !userMatchesProtocol(u, normType) || u.Password == "" {
+					continue
+				}
+				lcfg.Users = append(lcfg.Users, trectacore.ListenerUserConfig{
+					ID:       u.ID,
+					Password: u.Password,
+				})
+			}
+		case "ss2022":
+			lcfg.Users = nil
+			lcfg.PreSharedKey = ""
+			lcfg.Password = ""
+			for _, u := range users {
+				if !userMatchesProtocol(u, normType) || u.SSPSK == "" {
+					continue
+				}
+				lcfg.Users = append(lcfg.Users, trectacore.ListenerUserConfig{
+					ID:       u.ID,
+					Password: u.SSPSK,
+				})
+			}
+		case "mixed", "https-proxy":
+			lcfg.Users = nil
+			var tokens []string
+			for _, u := range users {
+				if !userMatchesProtocol(u, normType) {
+					continue
+				}
+				if u.Username == "" && u.MixedPass == "" && u.Token == "" {
+					continue
+				}
+				lcfg.Users = append(lcfg.Users, trectacore.ListenerUserConfig{
+					ID:       u.ID,
+					Username: u.Username,
+					Password: u.MixedPass,
+					Token:    u.Token,
+				})
+				if u.Token != "" {
+					tokens = append(tokens, u.Token)
+				}
+			}
+			var authCopy trectacore.ListenerAuthConfig
+			if lcfg.Auth != nil {
+				authCopy = *lcfg.Auth
+				authCopy.Users = nil
+				authCopy.Tokens = tokens
+			} else {
+				authCopy = trectacore.ListenerAuthConfig{
+					Required: len(lcfg.Users) > 0 || len(tokens) > 0,
+					Tokens:   tokens,
+				}
+			}
+			lcfg.Auth = &authCopy
+		}
+		out[i] = lcfg
+	}
+	return out
 }
