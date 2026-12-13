@@ -2,13 +2,16 @@ package servercli
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/baibeicha/trecta/internal/config"
 )
@@ -221,5 +224,123 @@ func TestParseServeFlagsTLSFlagsOverrideEnv(t *testing.T) {
 	}
 	if opts.AdminClientCAPath != "/etc/trecta/client-ca.crt" {
 		t.Fatalf("AdminClientCAPath = %q, want /etc/trecta/client-ca.crt", opts.AdminClientCAPath)
+	}
+}
+
+func TestParseServeFlagsPanelEnvAndOverrides(t *testing.T) {
+	t.Setenv("TRECTA_PANEL_URL", "https://panel.example.com")
+	t.Setenv("TRECTA_PANEL_ENROLL_TOKEN", "enroll-env")
+	t.Setenv("TRECTA_PANEL_STATE_DIR", "/var/lib/trecta-env")
+	t.Setenv("TRECTA_NODE_NAME", "node-env")
+	t.Setenv("TRECTA_NODE_REGION", "us-east")
+	t.Setenv("TRECTA_NODE_PUBLIC_HOST", "198.51.100.1")
+	t.Setenv("TRECTA_PANEL_INSECURE", "true")
+	t.Setenv("TRECTA_PANEL_HEARTBEAT_INTERVAL", "15s")
+
+	opts, err := parseServeFlags(nil)
+	if err != nil {
+		t.Fatalf("parseServeFlags env: %v", err)
+	}
+	if opts.PanelURL != "https://panel.example.com" ||
+		opts.PanelEnrollToken != "enroll-env" ||
+		opts.PanelStateDir != "/var/lib/trecta-env" ||
+		opts.NodeName != "node-env" ||
+		opts.NodeRegion != "us-east" ||
+		opts.NodePublicHost != "198.51.100.1" ||
+		!opts.PanelInsecure ||
+		opts.PanelHeartbeatInterval != 15*time.Second {
+		t.Fatalf("unexpected env options: %+v", opts)
+	}
+
+	opts2, err := parseServeFlags([]string{
+		"--panel-url", "https://override.example.com",
+		"--panel-enroll-token", "enroll-flag",
+		"--panel-state-dir", "/tmp/state",
+		"--node-name", "node-flag",
+		"--node-region", "eu-west",
+		"--node-public-host", "203.0.113.9",
+		"--panel-insecure=false",
+		"--panel-heartbeat-interval", "5s",
+	})
+	if err != nil {
+		t.Fatalf("parseServeFlags override: %v", err)
+	}
+	if opts2.PanelURL != "https://override.example.com" ||
+		opts2.PanelEnrollToken != "enroll-flag" ||
+		opts2.PanelStateDir != "/tmp/state" ||
+		opts2.NodeName != "node-flag" ||
+		opts2.NodeRegion != "eu-west" ||
+		opts2.NodePublicHost != "203.0.113.9" ||
+		opts2.PanelInsecure ||
+		opts2.PanelHeartbeatInterval != 5*time.Second {
+		t.Fatalf("unexpected overridden options: %+v", opts2)
+	}
+}
+
+func TestServerInitWithMixedAndTLSCertDir(t *testing.T) {
+	tmp := t.TempDir()
+	outPath := filepath.Join(tmp, "trecta-server.yaml")
+	certDir := filepath.Join(tmp, "certs")
+
+	var stdout, stderr bytes.Buffer
+	err := runServerInit([]string{
+		"--mode", "vps",
+		"--preset", "all",
+		"--host", "edge.example.com",
+		"--out", outPath,
+		"--qr=false",
+		"--with-mixed",
+		"--mixed-listen", ":1080",
+		"--tls-cert-dir", certDir,
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("runServerInit: %v", err)
+	}
+
+	cfg, err := config.Load(outPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("cfg.Validate: %v", err)
+	}
+
+	var foundMixed, foundTrojan bool
+	for _, ln := range cfg.Listeners {
+		switch ln.Type {
+		case "mixed":
+			foundMixed = true
+			if ln.Listen != ":1080" {
+				t.Fatalf("mixed Listen = %q, want :1080", ln.Listen)
+			}
+			if ln.Auth == nil || !ln.Auth.Required {
+				t.Fatalf("expected mixed Auth.Required=true, got %+v", ln.Auth)
+			}
+			if len(ln.Users) == 0 || ln.Users[0].Password == "" {
+				t.Fatalf("expected random initial password on mixed listener, got %+v", ln.Users)
+			}
+		case "trojan":
+			foundTrojan = true
+			wantCert := filepath.Join(certDir, "cert.pem")
+			wantKey := filepath.Join(certDir, "key.pem")
+			if ln.TLS == nil || ln.TLS.CertPath != wantCert || ln.TLS.KeyPath != wantKey {
+				t.Fatalf("trojan TLS paths = %+v, want cert=%q key=%q", ln.TLS, wantCert, wantKey)
+			}
+		}
+	}
+	if !foundMixed || !foundTrojan {
+		t.Fatalf("expected both mixed and trojan listeners (mixed=%v, trojan=%v)", foundMixed, foundTrojan)
+	}
+
+	certPath := filepath.Join(certDir, "cert.pem")
+	keyPath := filepath.Join(certDir, "key.pem")
+	if _, err := os.Stat(certPath); err != nil {
+		t.Fatalf("stat cert.pem: %v", err)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		t.Fatalf("stat key.pem: %v", err)
+	}
+	if _, err := tls.LoadX509KeyPair(certPath, keyPath); err != nil {
+		t.Fatalf("LoadX509KeyPair: %v", err)
 	}
 }

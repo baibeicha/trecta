@@ -31,20 +31,28 @@ import (
 
 // Options configures the headless VPS server runtime.
 type Options struct {
-	ConfigPath        string
-	EnvPath           string
-	EnvExplicit       bool
-	ListenAddr        string
-	ListenOverride    bool
-	AdminAddr         string
-	AdminSet          bool
-	AdminToken        string
-	AdminCertPath     string
-	AdminKeyPath      string
-	AdminClientCAPath string
-	AllowLocal        bool
-	Config            *trectacore.Config
-	Logger            *slog.Logger
+	ConfigPath             string
+	EnvPath                string
+	EnvExplicit            bool
+	ListenAddr             string
+	ListenOverride         bool
+	AdminAddr              string
+	AdminSet               bool
+	AdminToken             string
+	AdminCertPath          string
+	AdminKeyPath           string
+	AdminClientCAPath      string
+	AllowLocal             bool
+	PanelURL               string
+	PanelEnrollToken       string
+	PanelStateDir          string
+	NodeName               string
+	NodeRegion             string
+	NodePublicHost         string
+	PanelInsecure          bool
+	PanelHeartbeatInterval time.Duration
+	Config                 *trectacore.Config
+	Logger                 *slog.Logger
 }
 
 // Runner manages the headless trectacore.Engine, proxy listeners, health checks,
@@ -164,6 +172,9 @@ func BuildApp(opts Options, extra ...any) (*flecta.App, error) {
 		flecta.Of(New),
 		flecta.Of(newHealthHook),
 	)
+	if strings.TrimSpace(runnerOpts.PanelURL) != "" {
+		flectaOpts = append(flectaOpts, flecta.Of(NewPanelAgent))
+	}
 	flectaOpts = append(flectaOpts, extra...)
 
 	return flecta.New(flectaOpts...), nil
@@ -482,12 +493,14 @@ type statusListener struct {
 	Addr string `json:"addr"`
 }
 
-type syncUsersRequest struct {
-	Users     []syncUserEntry `json:"users"`
+// SyncUsersRequest is the payload for syncing active users and revocations.
+type SyncUsersRequest struct {
+	Users     []SyncUserEntry `json:"users"`
 	RevokeIDs []string        `json:"revoke_ids"`
 }
 
-type syncUserEntry struct {
+// SyncUserEntry describes a single user's credentials and allowed protocols.
+type SyncUserEntry struct {
 	ID        string   `json:"id"`
 	Username  string   `json:"username"`
 	UUID      string   `json:"uuid"`
@@ -496,6 +509,60 @@ type syncUserEntry struct {
 	MixedPass string   `json:"mixed_pass"`
 	Token     string   `json:"token"`
 	Protocols []string `json:"protocols"`
+}
+
+// SyncUsersResponse is the result returned after applying synced users.
+type SyncUsersResponse struct {
+	UpdatedListeners int `json:"updated_listeners"`
+	ActiveUsers      int `json:"active_users"`
+	RevokedTunnels   int `json:"revoked_tunnels"`
+}
+
+// ApplySyncedUsers updates active engine listeners with the provided users and
+// revokes any active tunnels for revokeIDs.
+func (r *Runner) ApplySyncedUsers(users []SyncUserEntry, revokeIDs []string) (updatedListeners int, activeUsers int, revokedTunnels int, err error) {
+	if r == nil || r.engine == nil {
+		return 0, 0, 0, errors.New("serverrt: runner not initialized")
+	}
+
+	r.mu.Lock()
+	var baseListeners []trectacore.ListenerConfig
+	hasCfgListeners := r.cfg != nil && len(r.cfg.Listeners) > 0
+	if hasCfgListeners {
+		baseListeners = make([]trectacore.ListenerConfig, len(r.cfg.Listeners))
+		copy(baseListeners, r.cfg.Listeners)
+	} else {
+		for i, ln := range r.listeners {
+			baseListeners = append(baseListeners, trectacore.ListenerConfig{
+				Name:   fmt.Sprintf("listener-%d", i+1),
+				Type:   "mixed",
+				Listen: ln.Addr().String(),
+			})
+		}
+	}
+	r.mu.Unlock()
+
+	nextListeners := buildUpdatedListeners(baseListeners, users)
+	if err := r.engine.UpdateUsers(nextListeners, nil); err != nil {
+		return 0, 0, 0, err
+	}
+
+	if hasCfgListeners {
+		r.mu.Lock()
+		if r.cfg != nil && len(r.cfg.Listeners) == len(nextListeners) {
+			r.cfg.Listeners = nextListeners
+		}
+		r.mu.Unlock()
+	}
+
+	revoked := 0
+	for _, id := range revokeIDs {
+		if id != "" {
+			revoked += r.engine.RevokeTenant(id, "")
+		}
+	}
+
+	return len(nextListeners), len(users), revoked, nil
 }
 
 // Routes registers the headless server Control API endpoints on the flecta router.
@@ -553,57 +620,25 @@ func (r *Runner) Routes(router *web.Router) {
 		}, nil
 	})
 
-	router.PUT("/api/v1/users", func(ctx context.Context) (map[string]any, error) {
+	router.PUT("/api/v1/users", func(ctx context.Context) (SyncUsersResponse, error) {
 		req := web.Request(ctx)
 		if req == nil || req.Body == nil {
-			return nil, web.BadRequest("missing request body")
+			return SyncUsersResponse{}, web.BadRequest("missing request body")
 		}
-		var body syncUsersRequest
+		var body SyncUsersRequest
 		if err := json.NewDecoder(io.LimitReader(req.Body, 1<<20)).Decode(&body); err != nil {
-			return nil, web.BadRequest("invalid json: " + err.Error())
+			return SyncUsersResponse{}, web.BadRequest("invalid json: " + err.Error())
 		}
 
-		r.mu.Lock()
-		var baseListeners []trectacore.ListenerConfig
-		hasCfgListeners := r.cfg != nil && len(r.cfg.Listeners) > 0
-		if hasCfgListeners {
-			baseListeners = make([]trectacore.ListenerConfig, len(r.cfg.Listeners))
-			copy(baseListeners, r.cfg.Listeners)
-		} else {
-			for i, ln := range r.listeners {
-				baseListeners = append(baseListeners, trectacore.ListenerConfig{
-					Name:   fmt.Sprintf("listener-%d", i+1),
-					Type:   "mixed",
-					Listen: ln.Addr().String(),
-				})
-			}
-		}
-		r.mu.Unlock()
-
-		updatedListeners := buildUpdatedListeners(baseListeners, body.Users)
-		if err := r.engine.UpdateUsers(updatedListeners, nil); err != nil {
-			return nil, web.BadRequest(err.Error())
+		updated, active, revoked, err := r.ApplySyncedUsers(body.Users, body.RevokeIDs)
+		if err != nil {
+			return SyncUsersResponse{}, web.BadRequest(err.Error())
 		}
 
-		if hasCfgListeners {
-			r.mu.Lock()
-			if r.cfg != nil && len(r.cfg.Listeners) == len(updatedListeners) {
-				r.cfg.Listeners = updatedListeners
-			}
-			r.mu.Unlock()
-		}
-
-		revokedTunnels := 0
-		for _, id := range body.RevokeIDs {
-			if id != "" {
-				revokedTunnels += r.engine.RevokeTenant(id, "")
-			}
-		}
-
-		return map[string]any{
-			"updated_listeners": len(updatedListeners),
-			"active_users":      len(body.Users),
-			"revoked_tunnels":   revokedTunnels,
+		return SyncUsersResponse{
+			UpdatedListeners: updated,
+			ActiveUsers:      active,
+			RevokedTunnels:   revoked,
 		}, nil
 	})
 
@@ -650,7 +685,7 @@ func normalizeProtocolType(t string) string {
 	}
 }
 
-func userMatchesProtocol(u syncUserEntry, normListenerType string) bool {
+func userMatchesProtocol(u SyncUserEntry, normListenerType string) bool {
 	if len(u.Protocols) == 0 {
 		return true
 	}
@@ -662,7 +697,7 @@ func userMatchesProtocol(u syncUserEntry, normListenerType string) bool {
 	return false
 }
 
-func buildUpdatedListeners(base []trectacore.ListenerConfig, users []syncUserEntry) []trectacore.ListenerConfig {
+func buildUpdatedListeners(base []trectacore.ListenerConfig, users []SyncUserEntry) []trectacore.ListenerConfig {
 	out := make([]trectacore.ListenerConfig, len(base))
 	for i, lcfg := range base {
 		normType := normalizeProtocolType(lcfg.Type)

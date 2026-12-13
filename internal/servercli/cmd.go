@@ -4,20 +4,27 @@ package servercli
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -85,47 +92,74 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 	adminKey := fs.String("admin-key", "", "Control API TLS private key PEM path (or set TRECTA_ADMIN_KEY)")
 	adminClientCA := fs.String("admin-client-ca", "", "Control API client CA PEM path for mTLS (or set TRECTA_ADMIN_CLIENT_CA)")
 	allowLocal := fs.Bool("allow-local", false, "allow proxying to 127.0.0.1/32 (dev only)")
+	panelURL := fs.String("panel-url", "", "Trecta panel base URL for pull-mode registration (or set TRECTA_PANEL_URL)")
+	panelEnrollToken := fs.String("panel-enroll-token", "", "Panel node enrollment token (or set TRECTA_PANEL_ENROLL_TOKEN)")
+	panelStateDir := fs.String("panel-state-dir", "", "Directory to persist panel-agent.json (or set TRECTA_PANEL_STATE_DIR)")
+	nodeName := fs.String("node-name", "", "Node display name for panel registration (or set TRECTA_NODE_NAME)")
+	nodeRegion := fs.String("node-region", "", "Node region for panel registration (or set TRECTA_NODE_REGION)")
+	nodePublicHost := fs.String("node-public-host", "", "Node public IP or domain for panel registration (or set TRECTA_NODE_PUBLIC_HOST)")
+	panelInsecure := fs.Bool("panel-insecure", false, "Skip TLS verification when connecting to panel (or set TRECTA_PANEL_INSECURE)")
+	panelHeartbeat := fs.Duration("panel-heartbeat-interval", 0, "Panel heartbeat interval (or set TRECTA_PANEL_HEARTBEAT_INTERVAL, default 10s)")
 	if err := fs.Parse(args); err != nil {
 		return serverrt.Options{}, err
 	}
 
-	token := strings.TrimSpace(*adminToken)
-	if token == "" {
-		token = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_TOKEN"))
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	insecure := *panelInsecure
+	if !visited["panel-insecure"] {
+		if raw := strings.TrimSpace(os.Getenv("TRECTA_PANEL_INSECURE")); raw != "" {
+			v, err := strconv.ParseBool(raw)
+			if err != nil {
+				return serverrt.Options{}, fmt.Errorf("invalid TRECTA_PANEL_INSECURE %q: %w", raw, err)
+			}
+			insecure = v
+		}
 	}
-	certPath := strings.TrimSpace(*adminCert)
-	if certPath == "" {
-		certPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_CERT"))
-	}
-	keyPath := strings.TrimSpace(*adminKey)
-	if keyPath == "" {
-		keyPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_KEY"))
-	}
-	clientCAPath := strings.TrimSpace(*adminClientCA)
-	if clientCAPath == "" {
-		clientCAPath = strings.TrimSpace(os.Getenv("TRECTA_ADMIN_CLIENT_CA"))
+
+	hbInterval := *panelHeartbeat
+	if !visited["panel-heartbeat-interval"] {
+		if raw := strings.TrimSpace(os.Getenv("TRECTA_PANEL_HEARTBEAT_INTERVAL")); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return serverrt.Options{}, fmt.Errorf("invalid TRECTA_PANEL_HEARTBEAT_INTERVAL %q: %w", raw, err)
+			}
+			hbInterval = d
+		}
 	}
 
 	opts := serverrt.Options{
-		ConfigPath:        *cfgPath,
-		EnvPath:           *envPath,
-		ListenAddr:        *listenAddr,
-		AdminAddr:         *adminAddr,
-		AdminToken:        token,
-		AdminCertPath:     certPath,
-		AdminKeyPath:      keyPath,
-		AdminClientCAPath: clientCAPath,
-		AllowLocal:        *allowLocal,
+		ConfigPath:             *cfgPath,
+		EnvPath:                *envPath,
+		ListenAddr:             *listenAddr,
+		ListenOverride:         visited["listen"],
+		AdminAddr:              *adminAddr,
+		AdminSet:               visited["admin"],
+		AdminToken:             strOrEnv(*adminToken, "TRECTA_ADMIN_TOKEN"),
+		AdminCertPath:          strOrEnv(*adminCert, "TRECTA_ADMIN_CERT"),
+		AdminKeyPath:           strOrEnv(*adminKey, "TRECTA_ADMIN_KEY"),
+		AdminClientCAPath:      strOrEnv(*adminClientCA, "TRECTA_ADMIN_CLIENT_CA"),
+		AllowLocal:             *allowLocal,
+		PanelURL:               strOrEnv(*panelURL, "TRECTA_PANEL_URL"),
+		PanelEnrollToken:       strOrEnv(*panelEnrollToken, "TRECTA_PANEL_ENROLL_TOKEN"),
+		PanelStateDir:          strOrEnv(*panelStateDir, "TRECTA_PANEL_STATE_DIR"),
+		NodeName:               strOrEnv(*nodeName, "TRECTA_NODE_NAME"),
+		NodeRegion:             strOrEnv(*nodeRegion, "TRECTA_NODE_REGION"),
+		NodePublicHost:         strOrEnv(*nodePublicHost, "TRECTA_NODE_PUBLIC_HOST"),
+		PanelInsecure:          insecure,
+		PanelHeartbeatInterval: hbInterval,
 	}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "listen":
-			opts.ListenOverride = true
-		case "admin":
-			opts.AdminSet = true
-		}
-	})
 	return opts, nil
+}
+
+func strOrEnv(flagVal, envKey string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(envKey))
 }
 
 func runServe(args []string) error {
@@ -316,6 +350,9 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 	outFlag := fs.String("out", "trecta-server.yaml", "output YAML path (use - for stdout)")
 	stdoutFlag := fs.Bool("stdout", false, "write YAML to stdout instead of a file")
 	qrFlag := fs.Bool("qr", true, "print Unicode QR code for the primary share URI")
+	withMixedFlag := fs.Bool("with-mixed", false, "append a mixed SOCKS5/HTTP listener with a random initial password")
+	mixedListenFlag := fs.String("mixed-listen", ":1080", "listen address for --with-mixed listener")
+	tlsCertDirFlag := fs.String("tls-cert-dir", "", "directory to generate self-signed cert.pem and key.pem for TLS listeners")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -447,6 +484,43 @@ func runServerInit(args []string, stdout, stderr io.Writer) error {
 			Type:   "mixed",
 			Listen: listenAddr,
 		})
+	} else if *withMixedFlag {
+		mixedListen := strings.TrimSpace(*mixedListenFlag)
+		if mixedListen == "" {
+			mixedListen = ":1080"
+		}
+		mixedPass, err := generateRandomHex(16)
+		if err != nil {
+			return err
+		}
+		listeners = append(listeners, trectacore.ListenerConfig{
+			Name:   "mixed",
+			Type:   "mixed",
+			Listen: mixedListen,
+			Auth: &trectacore.ListenerAuthConfig{
+				Required: true,
+			},
+			Users: []trectacore.ListenerUserConfig{
+				{
+					ID:       "default",
+					Username: "trecta",
+					Password: mixedPass,
+				},
+			},
+		})
+	}
+
+	if certDir := strings.TrimSpace(*tlsCertDirFlag); certDir != "" {
+		certPath, keyPath, err := generateSelfSignedTLSCert(certDir, host)
+		if err != nil {
+			return err
+		}
+		for i := range listeners {
+			if listeners[i].TLS != nil && listeners[i].TLS.Enabled {
+				listeners[i].TLS.CertPath = certPath
+				listeners[i].TLS.KeyPath = keyPath
+			}
+		}
 	}
 
 	outbounds := []trectacore.OutboundConfig{
@@ -626,6 +700,58 @@ func generateBase64Key(numBytes int) (string, error) {
 		return "", fmt.Errorf("generate random key: %w", err)
 	}
 	return base64.StdEncoding.EncodeToString(b), nil
+}
+
+func generateSelfSignedTLSCert(certDir, host string) (certPath, keyPath string, err error) {
+	if err := os.MkdirAll(certDir, 0o755); err != nil {
+		return "", "", fmt.Errorf("create tls cert dir: %w", err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("generate ecdsa key: %w", err)
+	}
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
+	serial, err := rand.Int(rand.Reader, serialLimit)
+	if err != nil {
+		return "", "", fmt.Errorf("generate cert serial: %w", err)
+	}
+
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(3650 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else if host != "" {
+		tmpl.DNSNames = []string{host}
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return "", "", fmt.Errorf("create self-signed cert: %w", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return "", "", fmt.Errorf("marshal ecdsa key: %w", err)
+	}
+
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+
+	certPath = filepath.Join(certDir, "cert.pem")
+	keyPath = filepath.Join(certDir, "key.pem")
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		return "", "", fmt.Errorf("write cert.pem: %w", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o644); err != nil {
+		return "", "", fmt.Errorf("write key.pem: %w", err)
+	}
+	return certPath, keyPath, nil
 }
 
 func printUsage() {
