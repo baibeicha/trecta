@@ -8,9 +8,10 @@ require (
 	github.com/baibeicha/flecta/db/sqlite v0.1.0-b.1
 	github.com/baibeicha/flecta/goatui v0.1.0-b.2
 	github.com/baibeicha/goatui v0.1.0-b.1
-	github.com/baibeicha/trectacore v0.3.0-b.3
+	github.com/baibeicha/trectacore v0.3.0-b.4
 	github.com/baibeicha/trectacore/tun v0.3.0-b.1
-	github.com/baibeicha/trectacore/xtransports v0.3.0-b.3
+	github.com/baibeicha/trectacore/xtransports v0.3.0-b.4
+	github.com/klauspost/compress v1.17.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/sys v0.50.0
 	gopkg.in/yaml.v3 v3.0.1
@@ -21,7 +22,6 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/btree v1.1.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/klauspost/compress v1.17.4 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

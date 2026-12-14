@@ -51,6 +51,10 @@ type Options struct {
 	NodePublicHost         string
 	PanelInsecure          bool
 	PanelHeartbeatInterval time.Duration
+	AuditDisabled          bool
+	AuditDir               string
+	AuditRetentionDays     int
+	AuditMaxBytes          int64
 	Config                 *trectacore.Config
 	Logger                 *slog.Logger
 }
@@ -67,6 +71,7 @@ type Runner struct {
 	listenAddrs  []string
 	startedAt    time.Time
 	log          *slog.Logger
+	audit        *auditBridge
 
 	mu           sync.Mutex
 	cfg          *trectacore.Config
@@ -250,6 +255,7 @@ func New(opts Options) (*Runner, error) {
 		listenAddrs:  listenAddrs,
 		startedAt:    time.Now(),
 		log:          log,
+		audit:        newAuditBridge(opts, log),
 		cfg:          cfg,
 	}, nil
 }
@@ -351,6 +357,10 @@ func (r *Runner) Init(context.Context) error {
 		r.log.Info("trecta-server listener started", "addr", ln.Addr().String(), "type", lcfg.Type)
 	}
 
+	if err := r.audit.start(r.engine, cfg); err != nil {
+		return fmt.Errorf("start auditlog: %w", err)
+	}
+
 	return nil
 }
 
@@ -380,6 +390,9 @@ func (r *Runner) Close(ctx context.Context) error {
 	drainCtx, cancelDrain := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancelDrain()
 	if err := r.engine.Shutdown(drainCtx); err != nil && (!errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil) {
+		errs = append(errs, err)
+	}
+	if err := r.audit.stop(drainCtx); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -546,6 +559,7 @@ func (r *Runner) ApplySyncedUsers(users []SyncUserEntry, revokeIDs []string) (up
 	if err := r.engine.UpdateUsers(nextListeners, nil); err != nil {
 		return 0, 0, 0, err
 	}
+	r.audit.updateUsers(users)
 
 	if hasCfgListeners {
 		r.mu.Lock()
@@ -611,6 +625,7 @@ func (r *Runner) Routes(router *web.Router) {
 			"active_conns":   snap.ActiveConns,
 			"reload_count":   snap.ReloadCount,
 			"listeners":      listeners,
+			"audit":          r.audit.stats(),
 		}, nil
 	})
 

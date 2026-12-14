@@ -70,6 +70,11 @@ func Main() {
 			fmt.Fprintf(os.Stderr, "server failed: %v\n", err)
 			os.Exit(1)
 		}
+	case "audit":
+		if err := runAudit(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "audit failed: %v\n", err)
+			os.Exit(1)
+		}
 	case "version", "-v", "--version":
 		fmt.Printf("trecta-server %s\n", version)
 	case "-h", "--help", "help":
@@ -100,6 +105,10 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 	nodePublicHost := fs.String("node-public-host", "", "Node public IP or domain for panel registration (or set TRECTA_NODE_PUBLIC_HOST)")
 	panelInsecure := fs.Bool("panel-insecure", false, "Skip TLS verification when connecting to panel (or set TRECTA_PANEL_INSECURE)")
 	panelHeartbeat := fs.Duration("panel-heartbeat-interval", 0, "Panel heartbeat interval (or set TRECTA_PANEL_HEARTBEAT_INTERVAL, default 10s)")
+	auditEnabled := fs.Bool("audit", true, "Enable compressed binary connection audit log (or set TRECTA_AUDIT_ENABLED)")
+	auditDir := fs.String("audit-dir", "", "Directory for binary audit logs (or set TRECTA_AUDIT_DIR, default <panel-state-dir>/audit)")
+	auditRetention := fs.Int("audit-retention", 0, "Audit log retention in days (or set TRECTA_AUDIT_RETENTION_DAYS, default 365)")
+	auditMaxBytes := fs.String("audit-max-bytes", "", "Maximum audit log footprint (or set TRECTA_AUDIT_MAX_BYTES, default 20GiB)")
 	if err := fs.Parse(args); err != nil {
 		return serverrt.Options{}, err
 	}
@@ -131,6 +140,19 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 		}
 	}
 
+	resolvedStateDir := strOrEnv(*panelStateDir, "TRECTA_PANEL_STATE_DIR")
+	auditDisabled, resolvedAuditDir, resolvedAuditDays, resolvedAuditMaxBytes, err := resolveServeAuditOptions(
+		resolvedStateDir,
+		visited["audit"],
+		*auditEnabled,
+		*auditDir,
+		*auditRetention,
+		*auditMaxBytes,
+	)
+	if err != nil {
+		return serverrt.Options{}, err
+	}
+
 	opts := serverrt.Options{
 		ConfigPath:             *cfgPath,
 		EnvPath:                *envPath,
@@ -145,12 +167,16 @@ func parseServeFlags(args []string) (serverrt.Options, error) {
 		AllowLocal:             *allowLocal,
 		PanelURL:               strOrEnv(*panelURL, "TRECTA_PANEL_URL"),
 		PanelEnrollToken:       strOrEnv(*panelEnrollToken, "TRECTA_PANEL_ENROLL_TOKEN"),
-		PanelStateDir:          strOrEnv(*panelStateDir, "TRECTA_PANEL_STATE_DIR"),
+		PanelStateDir:          resolvedStateDir,
 		NodeName:               strOrEnv(*nodeName, "TRECTA_NODE_NAME"),
 		NodeRegion:             strOrEnv(*nodeRegion, "TRECTA_NODE_REGION"),
 		NodePublicHost:         strOrEnv(*nodePublicHost, "TRECTA_NODE_PUBLIC_HOST"),
 		PanelInsecure:          insecure,
 		PanelHeartbeatInterval: hbInterval,
+		AuditDisabled:          auditDisabled,
+		AuditDir:               resolvedAuditDir,
+		AuditRetentionDays:     resolvedAuditDays,
+		AuditMaxBytes:          resolvedAuditMaxBytes,
 	}
 	return opts, nil
 }
@@ -765,6 +791,7 @@ Commands:
   validate    Validate trecta-server YAML/JSON configuration
   keygen      Generate cryptographic keys and IDs (reality)
   server      Bootstrap VPS server configs and client share URIs (init)
+  audit       Query and inspect compressed binary audit logs (query, stats)
   version     Print trecta-server version
   help        Show this help message
 `)
